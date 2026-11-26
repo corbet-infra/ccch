@@ -43,10 +43,27 @@ pub struct Fetched {
 impl Backend {
     pub fn from_config(cfg: &BackendConfig) -> Result<Backend> {
         let kp = read_key_pair(&cfg.credentials_file)?;
-        Backend::new(&cfg.endpoint, &cfg.region, &cfg.bucket, kp)
+        Backend::with_ca(
+            &cfg.endpoint,
+            &cfg.region,
+            &cfg.bucket,
+            kp,
+            cfg.ca_file.as_deref(),
+        )
     }
 
     pub fn new(endpoint: &str, region: &str, bucket: &str, kp: KeyPair) -> Result<Backend> {
+        Backend::with_ca(endpoint, region, bucket, kp, None)
+    }
+
+    /// Like `new`, trusting the PEM certificates in `ca_file` in addition to the public roots.
+    pub fn with_ca(
+        endpoint: &str,
+        region: &str,
+        bucket: &str,
+        kp: KeyPair,
+        ca_file: Option<&Path>,
+    ) -> Result<Backend> {
         let base = endpoint.trim_end_matches('/').to_string();
         let host = base
             .strip_prefix("https://")
@@ -59,7 +76,16 @@ impl Backend {
         if host.is_empty() {
             bail!("endpoint has no host");
         }
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        if let Some(ca) = ca_file {
+            let pem = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
+            for cert in reqwest::Certificate::from_pem_bundle(&pem)
+                .with_context(|| format!("parsing {}", ca.display()))?
+            {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(120))
             .pool_idle_timeout(Duration::from_secs(60))

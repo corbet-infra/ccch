@@ -46,6 +46,9 @@ pub struct BackendConfig {
     pub bucket: String,
     /// AWS shared-credentials file (`aws_access_key_id`, `aws_secret_access_key`).
     pub credentials_file: PathBuf,
+    /// Extra trusted root certificates (PEM), for a store behind a private CA.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
 }
 
 /// A relative and an absolute free-space barrier; the LOWER one in bytes applies (charter A7).

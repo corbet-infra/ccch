@@ -72,6 +72,9 @@ enum Cmd {
         credentials_file: PathBuf,
         #[arg(long, default_value = "")]
         prefix: String,
+        /// Extra trusted root certificates (PEM) for the source endpoint.
+        #[arg(long)]
+        ca_file: Option<PathBuf>,
         #[arg(long)]
         newer_than_days: Option<i64>,
     },
@@ -245,12 +248,13 @@ async fn main() -> Result<()> {
             src_bucket,
             credentials_file,
             prefix,
+            ca_file,
             newer_than_days,
         } => {
             let p = parts(&config)?;
             let kp = read_key_pair(&credentials_file)?;
-            let src =
-                Backend::new(&endpoint, &region, &src_bucket, kp).context("source endpoint")?;
+            let src = Backend::with_ca(&endpoint, &region, &src_bucket, kp, ca_file.as_deref())
+                .context("source endpoint")?;
             let r = ccch::seed::from_s3(
                 &p.cfg,
                 &p.store,
