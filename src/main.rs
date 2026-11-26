@@ -83,6 +83,9 @@ enum Cmd {
         /// Do nothing when this file exists; create it after a successful seed (a one-off Job).
         #[arg(long)]
         once_marker: Option<PathBuf>,
+        /// Objects fetched at once.
+        #[arg(long, default_value_t = 16)]
+        concurrency: usize,
     },
     /// Load and check a configuration, then exit.
     CheckConfig {
@@ -271,6 +274,7 @@ async fn main() -> Result<()> {
             ca_file,
             newer_than_days,
             once_marker,
+            concurrency,
         } => {
             if once_marker.as_ref().is_some_and(|m| m.exists()) {
                 println!("already seeded");
@@ -288,6 +292,7 @@ async fn main() -> Result<()> {
                 &src,
                 &prefix,
                 newer_than_days,
+                concurrency,
             )
             .await?;
             println!(

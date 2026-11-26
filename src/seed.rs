@@ -7,6 +7,7 @@ use crate::config::{Bucket, Config};
 use crate::spool::Spool;
 use crate::store::{self, Meta, Store};
 use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
 use md5::{Digest as _, Md5};
 use sha2::Sha256;
 use std::io::{Read, Write};
@@ -126,7 +127,39 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<(i64, PathBuf, String)>) -> Re
     Ok(())
 }
 
+/// Fetches one object to its own tmp file; two retries, then the error. `None`: gone at the source.
+async fn fetch_one(
+    store: &Store,
+    src: &Backend,
+    o: &crate::backend::ListEntry,
+) -> Result<Option<(PathBuf, crate::backend::Fetched)>> {
+    let mut attempt = 0;
+    loop {
+        let tmp = store.tmp_path();
+        match src.get_to_file(&o.key, &tmp).await {
+            Ok(Some(f)) if f.size != o.size => {
+                let _ = std::fs::remove_file(&tmp);
+                bail!("{}: listed {} bytes, fetched {}", o.key, o.size, f.size);
+            }
+            Ok(Some(f)) => return Ok(Some((tmp, f))),
+            Ok(None) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(None);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                attempt += 1;
+                if attempt > 2 {
+                    return Err(e.context(format!("fetching {}", o.key)));
+                }
+                tracing::warn!(key = %o.key, attempt, "fetch failed, retrying: {e:#}");
+            }
+        }
+    }
+}
+
 /// Seeds from another S3 endpoint (Frankfurt: the old JuiceFS gateway buckets).
+#[allow(clippy::too_many_arguments)]
 pub async fn from_s3(
     cfg: &Config,
     store: &Store,
@@ -135,6 +168,7 @@ pub async fn from_s3(
     src: &Backend,
     src_prefix: &str,
     newer_than_days: Option<i64>,
+    concurrency: usize,
 ) -> Result<Seeded> {
     let b = bucket(cfg, bucket_name)?.clone();
     let cutoff = newer_than_days.map(|d| crate::now_unix() - d * 86400);
@@ -144,22 +178,24 @@ pub async fn from_s3(
     }
     list.sort_by_key(|a| std::cmp::Reverse(a.last_modified));
     let mut out = Seeded::default();
+    let mut todo = Vec::new();
     for o in list {
-        let rel = &o.key[src_prefix.len()..];
-        let skey = format!("{}{}", b.prefix, rel);
+        let skey = format!("{}{}", b.prefix, &o.key[src_prefix.len()..]);
         if store.get(b.class, &skey)?.is_some() {
             out.skipped += 1;
-            continue;
+        } else {
+            todo.push((o, skey));
         }
-        let tmp = store.tmp_path();
-        let Some(f) = src.get_to_file(&o.key, &tmp).await? else {
-            let _ = std::fs::remove_file(&tmp);
-            continue;
-        };
-        if f.size != o.size {
-            let _ = std::fs::remove_file(&tmp);
-            bail!("{}: listed {} bytes, fetched {}", o.key, o.size, f.size);
-        }
+    }
+    // Fetches run concurrently (latency-bound); Store and Spool are only touched here, in one task.
+    let mut fetched = futures_util::stream::iter(todo)
+        .map(|(o, skey)| async move {
+            let r = fetch_one(store, src, &o).await;
+            (o, skey, r)
+        })
+        .buffer_unordered(concurrency.max(1));
+    while let Some((o, skey, r)) = fetched.next().await {
+        let Some((tmp, f)) = r? else { continue };
         let etag = match f.etag {
             Some(e) if !e.is_empty() => e,
             _ => {
