@@ -54,6 +54,9 @@ enum Cmd {
         dir: PathBuf,
         #[arg(long)]
         newer_than_days: Option<i64>,
+        /// Do nothing when this file exists; create it after a successful seed (a one-off Job).
+        #[arg(long)]
+        once_marker: Option<PathBuf>,
     },
     /// Fill the edge from another S3 endpoint.
     SeedS3 {
@@ -77,6 +80,9 @@ enum Cmd {
         ca_file: Option<PathBuf>,
         #[arg(long)]
         newer_than_days: Option<i64>,
+        /// Do nothing when this file exists; create it after a successful seed (a one-off Job).
+        #[arg(long)]
+        once_marker: Option<PathBuf>,
     },
     /// Load and check a configuration, then exit.
     CheckConfig {
@@ -182,6 +188,15 @@ async fn serve(config: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Creates the once-marker of a seed run.
+fn mark(marker: Option<&std::path::Path>) -> Result<()> {
+    if let Some(m) = marker {
+        std::fs::write(m, format!("{}\n", ccch::now_unix()))
+            .with_context(|| format!("writing {}", m.display()))?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -225,7 +240,12 @@ async fn main() -> Result<()> {
             bucket,
             dir,
             newer_than_days,
+            once_marker,
         } => {
+            if once_marker.as_ref().is_some_and(|m| m.exists()) {
+                println!("already seeded");
+                return Ok(());
+            }
             // No store key needed: seeding only fills the edge's disk and queues uploads.
             let cfg = Config::load(&config)?;
             let store = Store::open_root(&cfg.store_dir)?;
@@ -238,7 +258,7 @@ async fn main() -> Result<()> {
                 "seeded {} objects / {} bytes, {} already present",
                 r.objects, r.bytes, r.skipped
             );
-            Ok(())
+            mark(once_marker.as_deref())
         }
         Cmd::SeedS3 {
             config,
@@ -250,7 +270,12 @@ async fn main() -> Result<()> {
             prefix,
             ca_file,
             newer_than_days,
+            once_marker,
         } => {
+            if once_marker.as_ref().is_some_and(|m| m.exists()) {
+                println!("already seeded");
+                return Ok(());
+            }
             let p = parts(&config)?;
             let kp = read_key_pair(&credentials_file)?;
             let src = Backend::with_ca(&endpoint, &region, &src_bucket, kp, ca_file.as_deref())
@@ -269,7 +294,7 @@ async fn main() -> Result<()> {
                 "seeded {} objects / {} bytes, {} already present",
                 r.objects, r.bytes, r.skipped
             );
-            Ok(())
+            mark(once_marker.as_deref())
         }
         Cmd::CheckConfig { config } => {
             let cfg = Config::load(&config)?;
