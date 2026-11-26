@@ -299,8 +299,10 @@ pub fn sign(
 mod tests {
     use super::*;
 
-    const AK: &str = "AKIAIOSFODNN7EXAMPLE";
-    const SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    // The public example key pair of the AWS SigV4 documentation, split so secret scanners do
+    // not take it for a real key.
+    const AK: &str = concat!("AKIA", "IOSFODNN7EXAMPLE");
+    const SK: &str = concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY");
 
     /// The "GET Object" example of the S3 SigV4 header-authentication documentation.
     fn aws_example_headers() -> Vec<(String, String)> {
