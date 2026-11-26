@@ -66,10 +66,14 @@ impl Store {
         for c in Class::ALL {
             std::fs::create_dir_all(root.join(c.dir()))?;
         }
-        // Leftovers of writes interrupted by a crash.
+        // Leftovers of writes interrupted by a crash. Only old ones: another process (a seed beside
+        // the running edge) may be writing into the same directory right now.
+        let hour_ago = crate::now_unix() - 3600;
         if let Ok(rd) = std::fs::read_dir(root.join("tmp")) {
             for e in rd.flatten() {
-                let _ = std::fs::remove_file(e.path());
+                if e.metadata().is_ok_and(|m| mtime(&m) < hour_ago) {
+                    let _ = std::fs::remove_file(e.path());
+                }
             }
         }
         Ok(Store {

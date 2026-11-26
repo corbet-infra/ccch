@@ -223,8 +223,10 @@ async fn main() -> Result<()> {
             dir,
             newer_than_days,
         } => {
-            let p = parts(&config)?;
-            let (cfg, store, spool) = (p.cfg.clone(), p.store.clone(), p.spool.clone());
+            // No store key needed: seeding only fills the edge's disk and queues uploads.
+            let cfg = Config::load(&config)?;
+            let store = Store::open_root(&cfg.store_dir)?;
+            let spool = Spool::open(&cfg.spool_dir, &store)?;
             let r = tokio::task::spawn_blocking(move || {
                 ccch::seed::from_dir(&cfg, &store, &spool, &bucket, &dir, newer_than_days)
             })
