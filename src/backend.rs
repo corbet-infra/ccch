@@ -15,9 +15,18 @@ use tokio::io::AsyncWriteExt;
 /// Objects up to this size go up in one PUT; larger ones in parts of this size.
 pub const PART_SIZE: u64 = 64 * 1024 * 1024;
 
+/// How long a request with a body of `len` bytes may take: two minutes plus the time the body needs at
+/// 64 KiB/s. A slow line (many uploads sharing a home uplink) finishes; a dead connection still ends.
+pub fn upload_deadline(len: u64) -> Duration {
+    Duration::from_secs(120 + len / (64 * 1024))
+}
+
 #[derive(Clone)]
 pub struct Backend {
     client: reqwest::Client,
+    /// For requests with a body: no read timeout (nothing comes back while a body goes out), a deadline per
+    /// request from its size instead (`upload_deadline`).
+    upload_client: reqwest::Client,
     base: String,
     host: String,
     region: String,
@@ -76,22 +85,29 @@ impl Backend {
         if host.is_empty() {
             bail!("endpoint has no host");
         }
-        let mut builder = reqwest::Client::builder();
-        if let Some(ca) = ca_file {
-            let pem = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
-            for cert in reqwest::Certificate::from_pem_bundle(&pem)
-                .with_context(|| format!("parsing {}", ca.display()))?
-            {
-                builder = builder.add_root_certificate(cert);
+        let certs = match ca_file {
+            Some(ca) => {
+                let pem = std::fs::read(ca).with_context(|| format!("reading {}", ca.display()))?;
+                reqwest::Certificate::from_pem_bundle(&pem)
+                    .with_context(|| format!("parsing {}", ca.display()))?
             }
-        }
-        let client = builder
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(120))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .build()?;
+            None => Vec::new(),
+        };
+        let builder = || {
+            let mut b = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .tcp_keepalive(Duration::from_secs(30));
+            for cert in &certs {
+                b = b.add_root_certificate(cert.clone());
+            }
+            b
+        };
+        let client = builder().read_timeout(Duration::from_secs(120)).build()?;
+        let upload_client = builder().build()?;
         Ok(Backend {
             client,
+            upload_client,
             base,
             host,
             region: region.into(),
@@ -144,7 +160,13 @@ impl Backend {
         } else {
             format!("{}{}?{}", self.base, path, query)
         };
-        let mut req = self.client.request(method, url);
+        let mut req = match &body {
+            Some(b) => self
+                .upload_client
+                .request(method, url)
+                .timeout(upload_deadline(b.len() as u64)),
+            None => self.client.request(method, url),
+        };
         for (k, v) in extra.iter().chain(signed.iter()) {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -487,6 +509,13 @@ pub fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_deadline_grows_with_the_body() {
+        assert_eq!(upload_deadline(0), Duration::from_secs(120));
+        // a full part: 1024 s at 64 KiB/s plus the two minutes
+        assert_eq!(upload_deadline(PART_SIZE), Duration::from_secs(1144));
+    }
 
     #[test]
     fn base64_known_values() {
