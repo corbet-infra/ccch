@@ -17,7 +17,7 @@ a cache grows into whatever fits and gives space back, coldest first, when other
 | Effective age | Time since last use × class factor: `build-trusted` ×1, `nix` ×1, `build-ci` ×2, `pull-through` ×4, old `publication` ×8. The newest two bundles per publication are pinned. |
 | Order | Highest effective age first. Nothing used in the last 24 h unless the store's allowance is at risk. Pending uploads (the only copy) last. |
 | Foreign caches | `[[foreign_cache]]` directories (e.g. JuiceFS's read cache) take part with their own factor; any `rawstaging` directory is never touched. |
-| Store budget | `[sweep]`: up to `cap_tib`, shrinking for the account's other buckets down to `floor_tib`; the account allowance wins over the floor, with an alert. Nix data and `_ccch/` are never deleted by the sweeper; a kache entry goes as a pair, manifest first. |
+| Store budget | `[sweep]`, one of two modes. Fixed: `fixed_tib` is the bucket's whole budget (minus the barrier of that size); the account is divided into fixed shares, so nobody measures the others: no ListBuckets call, no other bucket is listed, no right outside the store bucket is needed; the run prints `others 0`; "at risk" means usage above the budget and there is no allowance alert. Shrinking (older): up to `cap_tib`, shrinking for the account's other buckets down to `floor_tib`; the account allowance (`allowance_tib`) wins over the floor, with an alert. `fixed_tib` together with any shrinking key is refused as ambiguous. Nix data and `_ccch/` are never deleted by the sweeper; a kache entry goes as a pair, manifest first. |
 
 ## S3 subset
 

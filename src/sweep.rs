@@ -1,9 +1,11 @@
 //! The play on the store: one singleton run (a timer or a CronJob) that keeps the store bucket
 //! inside its budget.
 //!
-//! Budget (charter A9): the bucket may use up to `cap`; it shrinks when the account's other buckets
-//! need room, down to `floor`; the account's stored-bytes allowance (minus its barrier) wins over
-//! the floor, with an alert.
+//! Budget (charter A9), two modes. Fixed (`fixed_tib`): the bucket's budget is exactly that size
+//! minus the barrier; nothing else is measured, no other bucket is listed. Shrinking (`allowance_tib`,
+//! `cap_tib`, `floor_tib`): the bucket may use up to `cap`; it shrinks when the account's other
+//! buckets need room, down to `floor`; the account's stored-bytes allowance (minus its barrier) wins
+//! over the floor, with an alert.
 //!
 //! Order (charter A26): last use = the latest of the store's write time and every edge's reported
 //! use; effective age = time since last use x class factor; highest first, down to `hysteresis`
@@ -14,7 +16,7 @@
 
 use crate::backend::{Backend, ListEntry};
 use crate::class::{Class, PUBLICATION_PINS, publication_group};
-use crate::config::Config;
+use crate::config::{Config, SweepMode};
 use crate::metrics::Metrics;
 use crate::play::{Candidate, plan};
 use crate::readlog;
@@ -45,6 +47,48 @@ pub fn budget(allowance: f64, barrier: u64, others: u64, cap: f64, floor: f64) -
         (room.min(cap) as u64, false)
     } else {
         (room.max(0.0) as u64, true)
+    }
+}
+
+/// Fixed mode: the budget is the fixed size minus the barrier (of the fixed size). "At risk" means
+/// usage above that budget; there is no allowance alert, as there is no floor to fall under.
+pub fn fixed_budget(tib: f64, barrier: &crate::config::Barrier, usage: u64) -> (u64, bool) {
+    let size = tib * crate::TIB;
+    let budget = (size - barrier.bytes(size as u64) as f64).max(0.0) as u64;
+    (budget, usage > budget)
+}
+
+/// Budget and risk for a run. `others` measures the account's other buckets and is called only in
+/// shrinking mode. Returns (others, budget, alert, at_risk).
+pub async fn resolve_budget(
+    mode: SweepMode,
+    barrier: &crate::config::Barrier,
+    usage: u64,
+    others: impl AsyncFnOnce() -> Result<u64>,
+) -> Result<(u64, u64, bool, bool)> {
+    match mode {
+        SweepMode::Fixed { tib } => {
+            let (b, risk) = fixed_budget(tib, barrier, usage);
+            Ok((0, b, false, risk))
+        }
+        SweepMode::Shrinking {
+            allowance_tib,
+            cap_tib,
+            floor_tib,
+        } => {
+            let others = others().await?;
+            let allowance = allowance_tib * crate::TIB;
+            let bar = barrier.bytes(allowance as u64);
+            let (b, alert) = budget(
+                allowance,
+                bar,
+                others,
+                cap_tib * crate::TIB,
+                floor_tib * crate::TIB,
+            );
+            let risk = (usage + others + bar) as f64 > allowance;
+            Ok((others, b, alert, risk))
+        }
     }
 }
 
@@ -240,33 +284,28 @@ pub async fn run(
         .await
         .context("listing the store bucket")?;
     let usage: u64 = listing.iter().map(|o| o.size).sum();
-    let mut others = 0u64;
-    for b in backend
-        .list_buckets()
-        .await
-        .context("listing the account's buckets")?
-    {
-        if b != backend.bucket() {
-            others += backend
-                .for_bucket(&b)
-                .list_all("")
+    let (others, budget_bytes, alert, at_risk) =
+        resolve_budget(sc.mode()?, &sc.barrier, usage, async || {
+            let mut others = 0u64;
+            for b in backend
+                .list_buckets()
                 .await
-                .with_context(|| format!("listing bucket {b}"))?
-                .iter()
-                .map(|o| o.size)
-                .sum::<u64>();
-        }
-    }
-    let allowance = sc.allowance_tib * crate::TIB;
-    let barrier = sc.barrier.bytes(allowance as u64);
-    let (budget_bytes, alert) = budget(
-        allowance,
-        barrier,
-        others,
-        sc.cap_tib * crate::TIB,
-        sc.floor_tib * crate::TIB,
-    );
-    let at_risk = (usage + others + barrier) as f64 > allowance;
+                .context("listing the account's buckets")?
+            {
+                if b != backend.bucket() {
+                    others += backend
+                        .for_bucket(&b)
+                        .list_all("")
+                        .await
+                        .with_context(|| format!("listing bucket {b}"))?
+                        .iter()
+                        .map(|o| o.size)
+                        .sum::<u64>();
+                }
+            }
+            Ok(others)
+        })
+        .await?;
     let (mut last, stale) = load_last_use(
         backend,
         &listing,
@@ -434,6 +473,56 @@ class = "nix"
         // Below the floor: the allowance wins, with an alert.
         let (b, a) = budget(3.0 * t, barrier, (2.5 * t) as u64, 1.5 * t, 1.0 * t);
         assert!(a && b < (1.0 * t) as u64);
+    }
+
+    fn bar() -> crate::config::Barrier {
+        crate::config::Barrier {
+            relative: 0.05,
+            absolute_gib: 100.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn fixed_mode_never_lists_other_buckets() {
+        let (others, budget, alert, risk) = resolve_budget(
+            SweepMode::Fixed { tib: 0.5 },
+            &bar(),
+            466_468_704_270,
+            async || -> Result<u64> { panic!("fixed mode must not measure other buckets") },
+        )
+        .await
+        .unwrap();
+        // 0.5 TiB: 5 % = 25.6 GiB is lower than 100 GiB, so the budget is 486.4 GiB.
+        assert_eq!(others, 0);
+        assert!(budget.abs_diff((486.4 * crate::GIB) as u64) <= 1);
+        assert!(!alert && !risk);
+    }
+
+    #[test]
+    fn fixed_budget_value_and_eviction_threshold() {
+        // 2 TiB: 5 % = 102.4 GiB, the absolute 100 GiB applies.
+        let (b, _) = fixed_budget(2.0, &bar(), 0);
+        assert_eq!(b, ((2.0 * crate::TIB) - 100.0 * crate::GIB) as u64);
+        // Eviction (and "at risk") starts exactly above the budget, not at it.
+        assert_eq!(fixed_budget(2.0, &bar(), b), (b, false));
+        assert_eq!(fixed_budget(2.0, &bar(), b + 1), (b, true));
+    }
+
+    #[tokio::test]
+    async fn shrinking_mode_still_measures_others() {
+        let t = crate::TIB;
+        let m = SweepMode::Shrinking {
+            allowance_tib: 3.0,
+            cap_tib: 1.5,
+            floor_tib: 1.0,
+        };
+        let (others, b, alert, _) = resolve_budget(m, &bar(), 0, async || Ok((0.5 * t) as u64))
+            .await
+            .unwrap();
+        assert_eq!(
+            (others, b, alert),
+            ((0.5 * t) as u64, (1.5 * t) as u64, false)
+        );
     }
 
     #[test]

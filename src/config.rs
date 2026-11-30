@@ -136,12 +136,20 @@ fn default_factor() -> f64 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SweepConfig {
-    /// The stored-bytes allowance of the whole account (all buckets).
-    pub allowance_tib: f64,
-    /// The store bucket may grow up to this ...
-    pub cap_tib: f64,
+    /// Fixed mode (PROPOSAL of the key): the store bucket's budget is exactly this many TiB (minus
+    /// the barrier). The account is divided into fixed shares, so nothing else is measured, no other
+    /// bucket is listed and no right outside the store bucket is needed. Excludes the three keys below.
+    #[serde(default)]
+    pub fixed_tib: Option<f64>,
+    /// Shrinking mode: the stored-bytes allowance of the whole account (all buckets).
+    #[serde(default)]
+    pub allowance_tib: Option<f64>,
+    /// ... the store bucket may grow up to this ...
+    #[serde(default)]
+    pub cap_tib: Option<f64>,
     /// ... and shrinks for other buckets down to this; the allowance wins over the floor.
-    pub floor_tib: f64,
+    #[serde(default)]
+    pub floor_tib: Option<f64>,
     /// Free headroom kept in the allowance (lower of the two, as everywhere).
     pub barrier: Barrier,
     /// Edges whose read reports must be fresh before anything is evicted by age.
@@ -167,6 +175,50 @@ fn default_grace_hours() -> i64 {
 }
 fn default_hysteresis() -> f64 {
     0.02
+}
+
+/// How the sweeper sizes the store bucket's budget.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SweepMode {
+    /// A fixed size in TiB; no other bucket is measured.
+    Fixed { tib: f64 },
+    /// The account's allowance, shrinking for the other buckets between floor and cap.
+    Shrinking {
+        allowance_tib: f64,
+        cap_tib: f64,
+        floor_tib: f64,
+    },
+}
+
+impl SweepConfig {
+    /// `fixed_tib` together with any of the shrinking keys is ambiguous and refused; the
+    /// shrinking keys must be given all three.
+    pub fn mode(&self) -> Result<SweepMode> {
+        match (
+            self.fixed_tib,
+            self.allowance_tib,
+            self.cap_tib,
+            self.floor_tib,
+        ) {
+            (Some(tib), None, None, None) => {
+                if tib.is_nan() || tib <= 0.0 {
+                    bail!("[sweep] fixed_tib must be positive");
+                }
+                Ok(SweepMode::Fixed { tib })
+            }
+            (Some(_), ..) => bail!(
+                "[sweep] fixed_tib is ambiguous together with allowance_tib/cap_tib/floor_tib: give one or the other"
+            ),
+            (None, Some(allowance_tib), Some(cap_tib), Some(floor_tib)) => {
+                Ok(SweepMode::Shrinking {
+                    allowance_tib,
+                    cap_tib,
+                    floor_tib,
+                })
+            }
+            _ => bail!("[sweep] needs fixed_tib, or all of allowance_tib, cap_tib and floor_tib"),
+        }
+    }
 }
 
 impl Config {
@@ -235,6 +287,9 @@ impl Config {
                     f.path.display()
                 );
             }
+        }
+        if let Some(sc) = &self.sweep {
+            sc.mode()?;
         }
         if !(0.0..=1.0).contains(&self.barrier.relative) || self.barrier.absolute_gib < 0.0 {
             bail!("barrier: relative must be within 0..1 and absolute_gib non-negative");
@@ -315,6 +370,31 @@ anonymous_read = true
             cfg.bucket_of_store_key("kache/trusted/artifacts/x")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn sweep_modes() {
+        const BAR: &str = "barrier = { relative = 0.05, absolute_gib = 100 }";
+        let ok = |extra: &str| -> Result<SweepMode> {
+            let text = format!("{}\n[sweep]\n{extra}\n{BAR}\n", base());
+            let cfg: Config = toml::from_str(&text).unwrap();
+            cfg.validate()?;
+            cfg.sweep.unwrap().mode()
+        };
+        assert_eq!(
+            ok("fixed_tib = 0.5").unwrap(),
+            SweepMode::Fixed { tib: 0.5 }
+        );
+        assert!(matches!(
+            ok("allowance_tib = 3.0\ncap_tib = 1.5\nfloor_tib = 1.0"),
+            Ok(SweepMode::Shrinking { .. })
+        ));
+        // Ambiguous: fixed plus any shrinking key.
+        assert!(ok("fixed_tib = 0.5\ncap_tib = 1.5").is_err());
+        // Incomplete shrinking keys, nothing at all, and a non-positive size.
+        assert!(ok("allowance_tib = 3.0").is_err());
+        assert!(ok("").is_err());
+        assert!(ok("fixed_tib = 0").is_err());
     }
 
     #[test]
