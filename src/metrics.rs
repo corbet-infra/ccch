@@ -47,10 +47,16 @@ impl Metrics {
 
     pub fn write(&self) {
         let Some(path) = &self.path else { return };
-        let tmp = path.with_extension("prom.tmp");
-        if std::fs::write(&tmp, self.render()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Err(e) = self.try_write(path) {
+            tracing::warn!(path = %path.display(), error = %e, "writing the metrics file failed");
         }
+    }
+
+    /// Temporary file in the same directory, then a rename: a reader never sees half a file.
+    fn try_write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("prom.tmp");
+        std::fs::write(&tmp, self.render())?;
+        std::fs::rename(&tmp, path)
     }
 }
 
@@ -65,5 +71,31 @@ mod tests {
         m.add("a{x=\"1\"}", 1.0);
         m.add("a{x=\"1\"}", 1.5);
         assert_eq!(m.render(), "a{x=\"1\"} 2.5\nb_total 2\n");
+    }
+
+    #[test]
+    fn writes_the_file_atomically_and_it_parses() {
+        let dir = std::env::temp_dir().join(format!("ccch-metrics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ccch-sweep.prom");
+        let m = Metrics::new(Some(path.clone()));
+        m.set("ccch_store_used_bytes", 472624787306.0);
+        m.set("ccch_store_budget_bytes", 1044536046388.0);
+        m.write();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let parsed: std::collections::BTreeMap<&str, f64> = text
+            .lines()
+            .map(|l| {
+                let (k, v) = l.split_once(' ').unwrap();
+                (k, v.parse().unwrap())
+            })
+            .collect();
+        assert_eq!(parsed["ccch_store_used_bytes"], 472624787306.0);
+        assert_eq!(parsed["ccch_store_budget_bytes"], 1044536046388.0);
+        // No sample carries a timestamp, and no temporary file is left behind.
+        assert!(text.lines().all(|l| l.split(' ').count() == 2));
+        assert!(!dir.join("ccch-sweep.prom.tmp").exists());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

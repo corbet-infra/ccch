@@ -397,6 +397,12 @@ pub async fn run(
         "ccch_store_usage_bytes",
         (usage - report.evicted_bytes) as f64,
     );
+    // The names observability reads (used / share): used after this run's eviction, the budget, the end of the run.
+    metrics.set(
+        "ccch_store_used_bytes",
+        (usage - report.evicted_bytes) as f64,
+    );
+    metrics.set("ccch_sweep_end_timestamp_seconds", crate::now_unix() as f64);
     metrics.set("ccch_store_others_bytes", others as f64);
     metrics.set("ccch_store_budget_bytes", budget_bytes as f64);
     metrics.set("ccch_store_allowance_alert", if alert { 1.0 } else { 0.0 });
