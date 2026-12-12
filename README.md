@@ -364,6 +364,24 @@ To move to a newer upstream release: change the tag and commit in `kache/upstrea
 version in `kache/pyproject.toml`, re-base the patches (`git apply` each in order on the new source;
 drop the ones upstream has taken), and dispatch the release.
 
+## celler: the Nix cache server, unpatched
+
+The fleet's Nix binary cache is Celler ([celler-cache/celler](https://github.com/celler-cache/celler), Apache-2.0).
+Upstream publishes no binaries, so this repository compiles its exact source and publishes the result as a release.
+Celler runs here without patches.
+
+| File | What it holds |
+|---|---|
+| `celler/upstream.toml` | The upstream repository and one exact commit. The release build fetches that commit and refuses anything else. |
+| `celler/pyproject.toml` | The release number (not a Python project: the one file a release table can read a version from). Upstream's own version stays at 0.1.0, so the number is ours and rises by one step in the commit that moves the pin. |
+| `.ci/release-build-celler.sh` | The release build: fetch, compile, check. |
+
+A release is the product `celler` (`[release.celler]` in `.ci/ccid.toml`): dispatch the workflow
+`release-celler` on `main`. It builds two static x86_64 Linux programs (musl), `cellerd` (the server)
+and `celler` (the client), and publishes them as `cellerd-v<version>-x86_64-unknown-linux-musl` and
+`celler-v<version>-x86_64-unknown-linux-musl` beside `SHA256SUMS`, in the release tagged
+`celler-v<version>`. A deployment takes the files by version and checksum. Nothing is compiled on a commit.
+
 ## Deployment
 
 Deployment lives in the family repository nixcache (the cache edge):

@@ -30,3 +30,17 @@ kind = "binary"
 version = "kache/pyproject.toml"
 platforms = ["linux-x86_64"]
 build = ["kache-release-build"]
+
+# The same repository also releases celler (celler-cache/celler, the Nix cache server and client the fleet runs), unpatched,
+# compiled from one pinned upstream commit (celler/upstream.toml) when a release is dispatched, never on a commit.
+# The release is two static Linux programs (x86_64, musl: cellerd and celler) plus SHA256SUMS.
+[checks.celler-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-celler.sh"]]
+cache = false
+
+[release.celler]
+kind = "binary"
+version = "celler/pyproject.toml"
+platforms = ["linux-x86_64"]
+build = ["celler-release-build"]

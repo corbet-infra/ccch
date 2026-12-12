@@ -1,0 +1,6 @@
+# The third-party source this package builds: one exact upstream commit, never a branch.
+# The release build fetches `commit` and refuses anything else, then compiles the server (cellerd) and the client
+# (celler) as static programs. Celler is built unpatched. Moving to a newer upstream commit changes these two lines
+# and celler/pyproject.toml together. Upstream publishes no binaries and no usable release tag.
+repository = "https://github.com/celler-cache/celler"
+commit = "a876b3fce85cacd14c7ccdf9887bc675bf892b2d"

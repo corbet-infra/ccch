@@ -1,0 +1,7 @@
+# Not a Python project: the one file ccid reads the release number of the celler package from (a release table can read a
+# version only from a Cargo.toml, a package.json or a pyproject.toml; [release.celler] version in .ci/ccid.toml names this one).
+# Upstream's workspace version is 0.1.0 at every commit and is never moved, so the number here is ours: it is raised by
+# one step in the same commit that moves the pin in celler/upstream.toml (a release number is used once).
+[project]
+name = "celler"
+version = "0.1.0"
