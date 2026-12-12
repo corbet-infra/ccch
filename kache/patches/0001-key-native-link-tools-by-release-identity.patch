@@ -1,0 +1,329 @@
+From 860ac239b9c3cb44fdcaae1c6ef5706d021ca323 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Mon, 9 Nov 2026 16:55:28 +0100
+Subject: [PATCH] cache-key: key native-link tools by release identity, not
+ bytes
+
+A linked unit's key folded the bytes of the linker rustc runs. The same
+rust-lld is an ELF binary under upstream rustup and a wrapper script under
+nixpkgs rustup, so identical rustc and C toolchains produced different
+host_linker values and no linked, proc-macro or build-script binary was
+shared between a lane and the CI runner.
+
+Key the bundled rust-lld by the rustc release that ships it (rustc -vV is
+already folded into every key), and every other linker by its file name and
+the first line of its --version. Placement decides which: a driver that
+rewrites rustc's bundled-lld selection (linker = "wild-cc" -> Wild/mold)
+reports its own linker through -print-prog-name, so the gcc-ld file never
+enters the key of a link it does not run. A linker that cannot report its
+version still makes the link uncacheable, like one that cannot be placed.
+
+Tests: bundled lld with ELF or wrapper bytes keys the same; a new rustc
+release re-keys; a same-release rebuild does not; a rewriting driver keys
+Wild and ignores the gcc-ld file.
+---
+ src/cache_key.rs       |  84 ++++++++++++++++++++++++-
+ src/cache_key/tests.rs | 137 +++++++++++++++++++++++++++++++++++++++--
+ src/native_link_key.rs |   4 +-
+ 3 files changed, 216 insertions(+), 9 deletions(-)
+
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index e82e906..d13687a 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -4063,7 +4063,16 @@ fn compute_key_into(
+             let memo_dir = crate::config::probe_memo_dir_for(invocation)?;
+             let linker =
+                 native_linker_for(args, rustc_version, driver, Some(&memo_dir), invocation)?;
+-            file_hasher.hash(&linker)
++            // Name the linker by the release it belongs to, never by its file
++            // bytes: the same upstream `rust-lld` is an ELF binary under
++            // upstream rustup and a wrapper script under nixpkgs rustup, and a
++            // distro rebuild changes a system linker's bytes without changing
++            // what it does. When rustc links through its bundled lld, the
++            // rustc version (already folded into every key) pins it, so a
++            // driver that rewrites that selection (wild-cc -> Wild/mold) is
++            // keyed by the linker it really runs instead.
++            let bundled = bundled_gcc_ld_dir(args, rustc_version, invocation);
++            linker_release_identity_for(&linker, bundled.as_deref(), rustc_version, invocation)
+         },
+         |sdkroot| match crate::native_link_key::sdk_identity_for_invocation(sdkroot, invocation)? {
+             Some(identity) => Ok(identity),
+@@ -11693,6 +11702,79 @@ fn bundled_gcc_ld_dir(
+     dir.join("ld.lld").is_file().then_some(dir)
+ }
+ 
++/// Release identity of the linker a native Linux link runs, for the cache key.
++///
++/// A key identifies a tool by the release it belongs to, never by the bytes of
++/// the file that happens to implement that release on this host. The bundled
++/// `rust-lld` is part of the rustc toolchain, so its identity is the rustc
++/// release already folded into every key: the same rustc ships it as an ELF
++/// binary under upstream rustup and as a wrapper script under nixpkgs rustup,
++/// and probing either file's bytes split the two hosts for no behavioral
++/// difference. It must not enter the key at all when the driver runs another
++/// linker: `linker = "wild-cc"` receives rustc's `-B <gcc-ld> -fuse-ld=lld`
++/// and rewrites it to Wild/mold, which the driver reports through
++/// `-print-prog-name`, so the placement (not rustc's default) decides.
++///
++/// Every other linker contributes its file name and the first line of its
++/// `--version`. That is the release signal the tool itself publishes, and it
++/// changes on an upgrade. A linker that cannot report it makes the link
++/// uncacheable, like a linker that cannot be placed.
++pub(crate) fn linker_release_identity_for(
++    linker: &Path,
++    bundled_gcc_ld: Option<&Path>,
++    rustc_version: &str,
++    env: &InvocationEnv,
++) -> Result<String> {
++    if bundled_gcc_ld.is_some_and(|dir| is_bundled_rust_lld(linker, dir)) {
++        let release = rustc_version
++            .lines()
++            .find_map(|line| line.strip_prefix("release: "))
++            .map(str::trim)
++            .filter(|release| !release.is_empty())
++            .unwrap_or("unknown");
++        let commit = rustc_version
++            .lines()
++            .find_map(|line| line.strip_prefix("commit-hash: "))
++            .map(str::trim)
++            .filter(|commit| !commit.is_empty());
++        return Ok(match commit {
++            Some(commit) => format!("rust-lld/rustc {release} ({commit})"),
++            None => format!("rust-lld/rustc {release}"),
++        });
++    }
++
++    let name = linker
++        .file_name()
++        .map(|name| name.to_string_lossy().into_owned())
++        .filter(|name| !name.is_empty())
++        .with_context(|| format!("linker {} has no file name", linker.display()))?;
++    let banner = crate::native_link_key::linker_banner(linker, env).with_context(|| {
++        format!(
++            "linker {} did not report a --version banner",
++            linker.display()
++        )
++    })?;
++    Ok(format!("{name}: {banner}"))
++}
++
++/// Whether `linker` is the `ld.lld` in rustc's `gcc-ld` directory. The
++/// placement reports the path the driver searched, so the comparison is
++/// normally exact; canonicalization covers a sysroot reached through a
++/// symlink.
++fn is_bundled_rust_lld(linker: &Path, gcc_ld: &Path) -> bool {
++    let bundled = gcc_ld.join("ld.lld");
++    if linker == bundled {
++        return true;
++    }
++    match (
++        std::fs::canonicalize(linker),
++        std::fs::canonicalize(&bundled),
++    ) {
++        (Ok(linker), Ok(bundled)) => linker == bundled,
++        _ => false,
++    }
++}
++
+ /// Get linker identity string for cache key, with file-based caching.
+ #[cfg(all(test, unix))]
+ fn get_linker_identity(args: &RustcArgs) -> Option<String> {
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index e4619fb..8d9805f 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -761,8 +761,9 @@ fn rustcs_bundled_lld_is_the_linker_when_rustc_defaults_to_it() {
+     );
+ }
+ 
+-/// Placement, the production file hasher and the fold together: the same
+-/// driver, flags and path with a new linker behind them give a new key.
++/// Placement, the production release-identity probe and the fold together:
++/// the same driver, flags and path with a new linker release behind them
++/// give a new key, while a rebuild of the same release does not.
+ #[cfg(unix)]
+ #[test]
+ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+@@ -775,7 +776,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+         &driver,
+         "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in -print-prog-name=*) echo \"${arg#-print-prog-name=}\" ;; esac; done\n",
+     );
+-    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "mold 2.42.1");
++    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "#!/bin/sh\necho 'mold 2.42.1'\n");
+     let env = InvocationEnv::from_parts([("PATH", &bin)], Some(root.clone()), None, root.clone());
+     let args = RustcArgs::parse_for(
+         &[
+@@ -792,7 +793,6 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+     )
+     .unwrap();
+     let memo = root.join("probes");
+-    let hasher = FileHasher::new_for(&env);
+     let key = || {
+         let mut fold = blake3::Hasher::new();
+         fold_native_link_runtime_identity_for(
+@@ -809,7 +809,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+             },
+             |driver, rustc_version| {
+                 let linker = native_linker_for(&args, rustc_version, driver, Some(&memo), &env)?;
+-                hasher.hash(&linker)
++                linker_release_identity_for(&linker, None, rustc_version, &env)
+             },
+             |_| unreachable!("linux fold must not probe the macOS SDK"),
+             &KeyEnv::default(),
+@@ -820,10 +820,135 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
+     };
+     let old = key();
+     assert_eq!(key(), old);
+-    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "mold 3.0.0");
++    // Same release, different bytes (a distro rebuild): the key must NOT move.
++    kache_fs::testutil::write_executable(
++        &bin.join("ld.mold"),
++        "#!/bin/sh\necho 'mold 2.42.1'\n# rebuilt bytes\n",
++    );
++    assert_eq!(
++        key(),
++        old,
++        "a rebuild of the same linker release must not re-key the link"
++    );
++    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "#!/bin/sh\necho 'mold 3.0.0'\n");
+     assert_ne!(key(), old, "an upgraded linker must re-key the link");
+ }
+ 
++/// rustc's bundled `rust-lld` is identified by the rustc release that ships
++/// it, not by the file in `gcc-ld`: upstream rustup installs an ELF binary,
++/// nixpkgs rustup a wrapper script around its own LLD, and both belong to the
++/// same rustc.
++#[cfg(unix)]
++#[test]
++fn bundled_rust_lld_keys_the_rustc_release_not_the_installed_file() {
++    let directory = tempfile::tempdir().unwrap();
++    let root = directory.path().canonicalize().unwrap();
++    let gcc_ld = root.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
++    std::fs::create_dir_all(&gcc_ld).unwrap();
++    let env = InvocationEnv::from_parts([("PATH", &root)], Some(root.clone()), None, root.clone());
++    let version = "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nrelease: 1.99.1\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\n";
++    let identity = |version: &str| {
++        linker_release_identity_for(&gcc_ld.join("ld.lld"), Some(&gcc_ld), version, &env).unwrap()
++    };
++
++    kache_fs::testutil::write_executable(&gcc_ld.join("ld.lld"), "ELF bytes of LLD 23.1.1");
++    let elf = identity(version);
++    assert!(elf.contains("rustc 1.99.1"), "{elf}");
++
++    kache_fs::testutil::write_executable(
++        &gcc_ld.join("ld.lld"),
++        "#!/bin/sh\necho 'LLD 22.1.8 (compatible with GNU linkers)'\n",
++    );
++    assert_eq!(
++        elf,
++        identity(version),
++        "the same rustc's bundled lld must key the same whatever rustup installed"
++    );
++
++    let next =
++        "rustc 1.100.0 (012345678 2026-11-01)\nrelease: 1.100.0\ncommit-hash: 0123456789abcdef\n";
++    assert_ne!(
++        elf,
++        identity(next),
++        "a new rustc release ships a new bundled lld and must re-key the link"
++    );
++}
++
++/// A driver that rewrites rustc's bundled-lld selection (`linker = "wild-cc"`
++/// runs Wild, with mold as its fallback) must key the linker it reports, not
++/// the `gcc-ld` file rustc asked for.
++#[cfg(unix)]
++#[test]
++fn a_rewriting_driver_keys_its_linker_and_never_the_bundled_lld() {
++    let directory = tempfile::tempdir().unwrap();
++    let root = directory.path().canonicalize().unwrap();
++    let bin = root.join("bin");
++    let sysroot = root.join("sysroot");
++    let gcc_ld = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
++    std::fs::create_dir_all(&bin).unwrap();
++    std::fs::create_dir_all(&gcc_ld).unwrap();
++    kache_fs::testutil::write_executable(&gcc_ld.join("ld.lld"), "ELF bytes of LLD");
++    let wild = root.join("wild/bin/wild");
++    std::fs::create_dir_all(wild.parent().unwrap()).unwrap();
++    kache_fs::testutil::write_executable(&wild, "#!/bin/sh\necho 'Wild 0.10.0'\n");
++    let driver = root.join("wild-cc");
++    let wild_path = wild.display().to_string();
++    kache_fs::testutil::write_executable(
++        &driver,
++        format!(
++            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in -print-prog-name=*) echo '{wild_path}' ;; esac; done\n"
++        ),
++    );
++    let env = InvocationEnv::from_parts([("PATH", &bin)], Some(root.clone()), None, root.clone());
++    let mut argv: Vec<String> = [
++        "rustc",
++        "--crate-name",
++        "probe",
++        "--crate-type",
++        "bin",
++        "src/main.rs",
++    ]
++    .into_iter()
++    .map(str::to_string)
++    .collect();
++    argv.extend([
++        "--sysroot".to_string(),
++        sysroot.display().to_string(),
++        format!("-Clinker={}", driver.display()),
++    ]);
++    let args = RustcArgs::parse_for(&argv, &env).unwrap();
++    let version = "rustc 1.99.1\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\n";
++    let identity = || {
++        let linker =
++            native_linker_for(&args, version, &driver, None, &env).expect("wild placement");
++        assert_eq!(linker, wild);
++        linker_release_identity_for(
++            &linker,
++            bundled_gcc_ld_dir(&args, version, &env).as_deref(),
++            version,
++            &env,
++        )
++        .unwrap()
++    };
++    let wild_key = identity();
++    assert!(wild_key.contains("Wild 0.10.0"), "{wild_key}");
++    assert!(
++        !wild_key.contains("rust-lld"),
++        "the bundled lld must stay out: {wild_key}"
++    );
++
++    // Changing the gcc-ld file the driver never runs must not move the key.
++    kache_fs::testutil::write_executable(&gcc_ld.join("ld.lld"), "different ELF bytes");
++    assert_eq!(wild_key, identity());
++
++    kache_fs::testutil::write_executable(&wild, "#!/bin/sh\necho 'Wild 0.11.0'\n");
++    assert_ne!(
++        wild_key,
++        identity(),
++        "an upgraded Wild must re-key the link"
++    );
++}
++
+ #[test]
+ fn cross_target_and_library_outputs_place_no_linker() {
+     for args in [
+diff --git a/src/native_link_key.rs b/src/native_link_key.rs
+index 7ba138c..f65eac5 100644
+--- a/src/native_link_key.rs
++++ b/src/native_link_key.rs
+@@ -568,8 +568,8 @@ pub(crate) fn linker_banner(linker: &Path, env: &InvocationEnv) -> Option<String
+ /// directory the search could look in (the driver's program directories,
+ /// each `-B` directory, every PATH entry, the placed linker's directory)
+ /// and the linker's name inside each of them must look as they did. See
+-/// [`location_stamp`]. The caller hashes the placed file's content on every
+-/// call. A linker given by path needs no driver and is not memoised.
++/// [`location_stamp`]. The caller probes the placed linker's release
++/// identity on every call. A linker given by path needs no driver and is not memoised.
+ pub(crate) fn place_linker_memoized_for(
+     memo_dir: &Path,
+     driver: &Path,
+-- 
+2.55.0
+

@@ -5,14 +5,28 @@ project = "ccch"
 [checks.rust]
 kind = "cargo"
 actions = ["fmt", "test", "clippy"]
-cache_tools = [["rustc", "-vV"], ["cargo", "--version"]]
 
 [render]
-render_schema = 2
+render_schema = 3
 
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
 checks = ["rust"]
 workflow = "ci"
-command = ["bash", ".ci/run-cached.sh"]
+command = ["ccid:run-declared-checks"]
+
+# This repository releases third-party software beside its own code: kache (kunobi-ninja/kache) with our patches,
+# compiled from one pinned upstream commit (kache/upstream.toml) when a release is dispatched, never on a commit.
+# The release is two static Linux programs (x86_64, musl: kache and kache-engine) plus SHA256SUMS.
+[checks.kache-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-kache.sh"]]
+# never cached: a cached check sees only its declared environment, and the release run hands over CCID_RELEASE_*
+cache = false
+
+[release.kache]
+kind = "binary"
+version = "kache/pyproject.toml"
+platforms = ["linux-x86_64"]
+build = ["kache-release-build"]

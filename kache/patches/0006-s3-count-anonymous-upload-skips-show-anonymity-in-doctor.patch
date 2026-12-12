@@ -1,0 +1,864 @@
+From c7c1f2fc4e312db7ea7c235d5ec4ed0133611edb Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 12:20:22 +0100
+Subject: [PATCH] s3: count anonymous upload skips as skipped, show anonymity
+
+---
+ crates/kache-protocol/src/lib.rs             |   6 +
+ crates/kache-protocol/tests/compatibility.rs |   1 +
+ src/cache_remote.rs                          |  12 ++
+ src/cli.rs                                   |  92 +++++++--
+ src/cli/tests.rs                             | 185 ++++++++++++++++++-
+ src/daemon.rs                                |  60 ++++++
+ src/daemon/tests.rs                          | 178 ++++++++++++++++++
+ src/daemon_lifecycle.rs                      |   1 +
+ src/remote_backend.rs                        |  35 ++++
+ 9 files changed, 542 insertions(+), 28 deletions(-)
+
+diff --git a/crates/kache-protocol/src/lib.rs b/crates/kache-protocol/src/lib.rs
+index 258ad20..1bdfc59 100644
+--- a/crates/kache-protocol/src/lib.rs
++++ b/crates/kache-protocol/src/lib.rs
+@@ -221,6 +221,12 @@ pub struct DaemonHealth {
+     /// from the lifecycle control endpoint, which does not carry it.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub remote_readonly: Option<bool>,
++    /// Whether the daemon's remote backend skips writes for lack of
++    /// credentials (anonymous mode). `None` from older daemons, from the
++    /// lifecycle control endpoint (which does not carry it), and until the
++    /// daemon has built its backend.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub remote_anonymous: Option<bool>,
+ }
+ 
+ /// The configuration the daemon loaded at startup, carried in every
+diff --git a/crates/kache-protocol/tests/compatibility.rs b/crates/kache-protocol/tests/compatibility.rs
+index c19d14e..0dd9223 100644
+--- a/crates/kache-protocol/tests/compatibility.rs
++++ b/crates/kache-protocol/tests/compatibility.rs
+@@ -107,6 +107,7 @@ fn clients_cannot_inject_daemon_prefetch_attribution() {
+ fn legacy_health_and_configuration_remain_distinguishable() {
+     let health: DaemonHealth = from_value(json!({})).unwrap();
+     assert_eq!(health.remote_readonly, None);
++    assert_eq!(health.remote_anonymous, None);
+     assert_eq!(health.version, "");
+     let config: EffectiveConfig = from_value(json!({
+         "max_size": 1024, "cache_dir": "/cache", "runtime_dir": "/run",
+diff --git a/src/cache_remote.rs b/src/cache_remote.rs
+index 949ccbe..843573c 100644
+--- a/src/cache_remote.rs
++++ b/src/cache_remote.rs
+@@ -61,6 +61,12 @@ pub trait CacheRemote: Send + Sync {
+         &self,
+         crate_names: &HashSet<String>,
+     ) -> Result<HashMap<String, String>>;
++
++    /// Whether the backend skips every write for lack of credentials
++    /// (anonymous mode). `false` for transports that always attempt writes.
++    fn backend_is_anonymous(&self) -> bool {
++        false
++    }
+ }
+ 
+ /// v3 client-planner objects: build manifests, planner shards and
+@@ -136,6 +142,12 @@ impl V3Remote {
+ 
+ #[async_trait]
+ impl CacheRemote for V3Remote {
++    /// Whether the wrapped backend skips every write for lack of
++    /// credentials (anonymous mode).
++    fn backend_is_anonymous(&self) -> bool {
++        self.backend.is_anonymous()
++    }
++
+     async fn exists_entry(&self, cache_key: &str, crate_name: &str) -> Result<bool> {
+         self.layout().exists_entry(cache_key, crate_name).await
+     }
+diff --git a/src/cli.rs b/src/cli.rs
+index 5e33bec..75bb84e 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -7675,31 +7675,70 @@ pub(crate) struct Check {
+ 
+ /// Doctor's "Remote writes" check. A daemon keeps the write mode it started
+ /// with, so it can skip the uploads of a writable process; the daemon is asked
+-/// only when this process could upload.
++/// only when this process could upload. An anonymous backend (no credential
++/// anywhere in the chain) skips every write without touching the network, so
++/// the row names that mode instead of claiming read-write.
+ fn remote_writes_check(
+     forced_reason: Option<String>,
+     remote_readonly: bool,
+-    daemon_readonly: impl FnOnce() -> Option<bool>,
++    local_anonymous: bool,
++    daemon_uploads: impl FnOnce() -> crate::daemon::DaemonUploadMode,
+ ) -> Check {
+-    let daemon_skips_uploads = !remote_readonly && daemon_readonly() == Some(true);
+-    let detail = if let Some(reason) = forced_reason {
+-        format!("read-only — {reason}")
++    // `bool::then` is lazy, so a process that cannot upload never asks the
++    // daemon — same as before, when the closure sat behind `&&`.
++    let daemon = (!remote_readonly).then(daemon_uploads).unwrap_or_default();
++    let (pass, detail, fix) = if let Some(reason) = forced_reason {
++        (true, format!("read-only — {reason}"), None)
+     } else if remote_readonly {
+-        "read-only (KACHE_REMOTE_READONLY or cache.remote_readonly)".to_string()
+-    } else if daemon_skips_uploads {
+-        "read-write here, but the daemon is read-only and skips uploads".to_string()
++        (
++            true,
++            "read-only (KACHE_REMOTE_READONLY or cache.remote_readonly)".to_string(),
++            None,
++        )
++    } else if local_anonymous && daemon.anonymous {
++        (
++            true,
++            "anonymous here and on the daemon (no credentials configured) — remote writes are skipped"
++                .to_string(),
++            None,
++        )
++    } else if local_anonymous {
++        let mut detail =
++            "anonymous here (no credentials configured) — this process skips remote writes"
++                .to_string();
++        if daemon.readonly {
++            detail.push_str("; the daemon is read-only and skips uploads too");
++        }
++        (true, detail, None)
++    } else if daemon.readonly {
++        (
++            false,
++            "read-write here, but the daemon is read-only and skips uploads".to_string(),
++            Some(
++                "run `kache daemon restart` from this environment; an installed service takes the \
++                 setting from its own environment and config"
++                    .to_string(),
++            ),
++        )
++    } else if daemon.anonymous {
++        (
++            false,
++            "read-write here, but the daemon is anonymous (no credentials configured) and skips uploads"
++                .to_string(),
++            Some(
++                "run `kache daemon restart` from an environment with credentials; an installed \
++                 service takes them from its own environment and config"
++                    .to_string(),
++            ),
++        )
+     } else {
+-        "read-write".to_string()
++        (true, "read-write".to_string(), None)
+     };
+     Check {
+         label: "Remote writes",
+-        pass: !daemon_skips_uploads,
++        pass,
+         detail,
+-        fix: daemon_skips_uploads.then(|| {
+-            "run `kache daemon restart` from this environment; an installed service takes the \
+-             setting from its own environment and config"
+-                .to_string()
+-        }),
++        fix,
+     }
+ }
+ 
+@@ -8261,12 +8300,15 @@ pub fn doctor(
+             detail: remote.describe(),
+             fix: None,
+         });
++        // One backend build serves both rows: the writes row reads its
++        // anonymity, the access row probes through it.
++        let (access, local_anonymous) = remote_access_check(remote, cfg.s3_pool_idle_secs);
+         checks.push(remote_writes_check(
+             crate::policy::forced_remote_readonly().map(|forced| forced.reason),
+             cfg.remote_readonly,
+-            || crate::daemon::daemon_remote_readonly(cfg),
++            local_anonymous,
++            || crate::daemon::daemon_upload_mode(cfg),
+         ));
+-        let access = remote_access_check(remote, cfg.s3_pool_idle_secs);
+         checks.push(Check {
+             label: "Remote access",
+             pass: access.pass,
+@@ -8717,8 +8759,13 @@ const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
+ 
+ /// Probe the remote with a GET for a key that is never written. A miss means
+ /// the store answered and the credentials were accepted; unlike a HEAD, a
+-/// refused GET carries the store's reason.
+-fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64) -> RemoteAccess {
++/// refused GET carries the store's reason. Also reports whether the backend
++/// it probed with is anonymous (no credentials configured), so the "Remote
++/// writes" row can share that answer instead of building a second backend.
++fn remote_access_check(
++    remote: &crate::config::RemoteConfig,
++    pool_idle_secs: u64,
++) -> (RemoteAccess, bool) {
+     let region = match &remote.backend {
+         crate::config::RemoteBackendConfig::S3(s3) => Some(s3.region.clone()),
+         crate::config::RemoteBackendConfig::Filesystem(_)
+@@ -8727,6 +8774,7 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
+     };
+     let key = crate::config::join_remote_key(&remote.prefix, "kache-doctor-probe");
+     let mut credentials = None;
++    let mut anonymous = false;
+     let result = tokio::runtime::Builder::new_current_thread()
+         .enable_all()
+         .build()
+@@ -8734,12 +8782,16 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
+         .and_then(|runtime| {
+             runtime.block_on(async {
+                 let backend = crate::remote_backend::create_backend(remote, pool_idle_secs).await?;
++                anonymous = backend.is_anonymous();
+                 let probe = probe_remote(backend.as_ref(), &key, REMOTE_PROBE_TIMEOUT).await;
+                 credentials = backend.credential_source();
+                 probe
+             })
+         });
+-    remote_access_from(result, region.as_deref(), credentials.as_deref())
++    (
++        remote_access_from(result, region.as_deref(), credentials.as_deref()),
++        anonymous,
++    )
+ }
+ 
+ async fn probe_remote(
+diff --git a/src/cli/tests.rs b/src/cli/tests.rs
+index 91b01fe..6c5af10 100644
+--- a/src/cli/tests.rs
++++ b/src/cli/tests.rs
+@@ -392,6 +392,109 @@ fn remote_access_names_the_credential_source_and_a_stopped_chain() {
+     );
+ }
+ 
++/// The writes row shares the probed backend's anonymity: an offline
++/// filesystem backend is never anonymous.
++#[test]
++fn remote_access_reports_a_filesystem_backend_as_not_anonymous() {
++    let root = tempfile::tempdir().unwrap();
++    let remote = crate::config::RemoteConfig {
++        restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
++        prefix: "artifacts".to_string(),
++        backend: crate::config::RemoteBackendConfig::Filesystem(
++            crate::config::FilesystemRemoteConfig {
++                root: root.path().to_path_buf(),
++                atomic_write_dir: root.path().join(".staging"),
++            },
++        ),
++    };
++    let (access, anonymous) = remote_access_check(&remote, 30);
++    assert!(access.pass, "{}", access.detail);
++    assert!(!anonymous);
++}
++
++/// Hold every S3 credential source empty while the backend builds: the same
++/// shape as the probe the backend itself runs, so the build must resolve
++/// anonymous. Callers also hold `process_state_test_lock`; the guard
++/// restores the process environment on drop.
++struct ScrubbedS3Env {
++    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
++}
++
++impl ScrubbedS3Env {
++    fn hold() -> Self {
++        const VARS: &[&str] = &[
++            "KACHE_S3_ACCESS_KEY",
++            "KACHE_S3_SECRET_KEY",
++            "AWS_ACCESS_KEY_ID",
++            "AWS_SECRET_ACCESS_KEY",
++            "AWS_SESSION_TOKEN",
++            "AWS_PROFILE",
++            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
++            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
++            "AWS_ROLE_ARN",
++            "AWS_WEB_IDENTITY_TOKEN_FILE",
++            "AWS_EC2_METADATA_SERVICE_ENDPOINT",
++            "AWS_CONFIG_FILE",
++            "AWS_SHARED_CREDENTIALS_FILE",
++        ];
++        let missing = std::env::temp_dir().join("kache-no-such-dir-for-tests");
++        let mut previous = Vec::with_capacity(VARS.len() + 1);
++        for &key in VARS {
++            previous.push((key, std::env::var_os(key)));
++            unsafe { std::env::remove_var(key) };
++        }
++        // Point file sources at nothing, and keep the EC2 metadata endpoint
++        // from being probed over the network at all.
++        for (key, value) in [
++            ("AWS_CONFIG_FILE", missing.join("config")),
++            ("AWS_SHARED_CREDENTIALS_FILE", missing.join("credentials")),
++        ] {
++            previous.push((key, std::env::var_os(key)));
++            unsafe { std::env::set_var(key, value) };
++        }
++        previous.push((
++            "AWS_EC2_METADATA_DISABLED",
++            std::env::var_os("AWS_EC2_METADATA_DISABLED"),
++        ));
++        unsafe { std::env::set_var("AWS_EC2_METADATA_DISABLED", "true") };
++        ScrubbedS3Env { previous }
++    }
++}
++
++impl Drop for ScrubbedS3Env {
++    fn drop(&mut self) {
++        for (key, value) in self.previous.drain(..) {
++            match value {
++                Some(value) => unsafe { std::env::set_var(key, value) },
++                None => unsafe { std::env::remove_var(key) },
++            }
++        }
++    }
++}
++
++/// A keyless S3 backend resolves anonymous at build time, before any probe
++/// request: even when the endpoint refuses connections, the access check
++/// reports the anonymity the writes row needs.
++#[test]
++fn remote_access_reports_a_keyless_backend_as_anonymous() {
++    let _lock = crate::test_support::process_state_test_lock();
++    let _env = ScrubbedS3Env::hold();
++    let remote = crate::config::RemoteConfig {
++        restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
++        prefix: "artifacts".to_string(),
++        backend: crate::config::RemoteBackendConfig::S3(crate::config::S3RemoteConfig {
++            bucket: "bucket".to_string(),
++            endpoint: Some("http://127.0.0.1:1".to_string()),
++            region: "us-east-1".to_string(),
++            profile: None,
++            user_agent: None,
++        }),
++    };
++    let (access, anonymous) = remote_access_check(&remote, 30);
++    assert!(!access.pass, "a refused endpoint cannot pass");
++    assert!(anonymous, "a keyless backend must report anonymous");
++}
++
+ /// A transport whose GET never answers.
+ struct Silent;
+ 
+@@ -5645,7 +5748,12 @@ fn stats_show_a_read_only_daemon_to_a_writable_process() {
+ /// daemon only when this process could upload.
+ #[test]
+ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
+-    let check = remote_writes_check(None, false, || Some(true));
++    use crate::daemon::DaemonUploadMode;
++    let mode = |readonly: bool| DaemonUploadMode {
++        readonly,
++        anonymous: false,
++    };
++    let check = remote_writes_check(None, false, false, || mode(true));
+     assert!(!check.pass, "{}", check.detail);
+     assert!(
+         check.detail.contains("daemon is read-only"),
+@@ -5658,14 +5766,13 @@ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
+             .as_deref()
+             .is_some_and(|fix| fix.contains("kache daemon restart"))
+     );
+-    for daemon in [Some(false), None] {
+-        let check = remote_writes_check(None, false, || daemon);
+-        assert!(check.pass, "{daemon:?}");
+-        assert_eq!(check.detail, "read-write");
+-        assert!(check.fix.is_none());
+-    }
++    // A writable daemon leaves a writable process alone.
++    let check = remote_writes_check(None, false, false, || mode(false));
++    assert!(check.pass);
++    assert_eq!(check.detail, "read-write");
++    assert!(check.fix.is_none());
+     for forced in [None, Some("pull request".to_string())] {
+-        let check = remote_writes_check(forced.clone(), true, || {
++        let check = remote_writes_check(forced.clone(), true, false, || {
+             panic!("a process that cannot upload must not ask the daemon")
+         });
+         assert!(check.pass);
+@@ -5676,6 +5783,68 @@ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
+     }
+ }
+ 
++/// Doctor names anonymous mode in "Remote writes" instead of claiming
++/// read-write: a backend without credentials skips every write.
++#[test]
++fn doctor_names_anonymous_mode_in_remote_writes() {
++    use crate::daemon::DaemonUploadMode;
++    let mode = |readonly: bool, anonymous: bool| DaemonUploadMode {
++        readonly,
++        anonymous,
++    };
++
++    // Keyless here and on the daemon: everything skips, and the row says so.
++    let check = remote_writes_check(None, false, true, || mode(false, true));
++    assert!(check.pass, "{}", check.detail);
++    assert!(check.detail.contains("anonymous"), "{}", check.detail);
++    assert!(check.detail.contains("daemon"), "{}", check.detail);
++    assert!(check.fix.is_none());
++
++    // Keyless here, writable daemon: this process skips its own publishes.
++    let check = remote_writes_check(None, false, true, || mode(false, false));
++    assert!(check.pass, "{}", check.detail);
++    assert!(check.detail.contains("anonymous here"), "{}", check.detail);
++    assert!(!check.detail.contains("daemon"), "{}", check.detail);
++    assert!(check.fix.is_none());
++
++    // Keyless here, read-only daemon: both sides skip.
++    let check = remote_writes_check(None, false, true, || mode(true, false));
++    assert!(check.pass, "{}", check.detail);
++    assert!(check.detail.contains("anonymous here"), "{}", check.detail);
++    assert!(
++        check.detail.contains("daemon is read-only"),
++        "{}",
++        check.detail
++    );
++    assert!(check.fix.is_none());
++
++    // Credentialed here, anonymous daemon: manifests would publish while the
++    // daemon skips the entries they list — the same hazard class as a
++    // read-only daemon.
++    let check = remote_writes_check(None, false, false, || mode(false, true));
++    assert!(!check.pass, "{}", check.detail);
++    assert!(
++        check.detail.contains("daemon is anonymous"),
++        "{}",
++        check.detail
++    );
++    assert!(
++        check
++            .fix
++            .as_deref()
++            .is_some_and(|fix| fix.contains("kache daemon restart"))
++    );
++
++    // Forced and configured read-only still win, and never ask the daemon.
++    for forced in [None, Some("pull request".to_string())] {
++        let check = remote_writes_check(forced.clone(), true, true, || {
++            panic!("a process that cannot upload must not ask the daemon")
++        });
++        assert!(check.pass);
++        assert!(check.detail.starts_with("read-only"), "{}", check.detail);
++    }
++}
++
+ /// What kache-action reads from `kache stats`: the rest of the first line
+ /// whose `Remote` label is followed by a colon or at least two spaces.
+ fn action_remote_value(lines: &[String]) -> Option<String> {
+diff --git a/src/daemon.rs b/src/daemon.rs
+index a54b561..73c9c9f 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -3163,6 +3163,12 @@ impl Daemon {
+                 version: self.version.clone(),
+                 build_epoch: build_epoch(),
+                 remote_readonly: Some(self.config.remote_readonly),
++                // The memoized backend, when this daemon has built one; the
++                // handler stays sync and cheap either way.
++                remote_anonymous: self
++                    .remote_backend
++                    .get()
++                    .map(|backend| backend.is_anonymous()),
+             }),
+             ..Response::ok()
+         }
+@@ -3830,6 +3836,27 @@ impl Daemon {
+             return Response::ok();
+         }
+ 
++        if remote_cache.backend_is_anonymous() {
++            // Nothing below would reach the network: an anonymous backend
++            // skips every write, so this is a skipped upload, not a
++            // completed one. The key cache stays untouched (nothing was
++            // written, so the key must not flip positive), no bytes are
++            // recorded and no transfer event is emitted; the intent retires
++            // like any other terminal skip.
++            self.transfer_counters
++                .uploads_skipped
++                .fetch_add(1, Ordering::Relaxed);
++            tracing::debug!(
++                crate_name = job.crate_name,
++                key = key_short,
++                "skipping upload — anonymous backend has no credentials"
++            );
++            if let Err(error) = remove_upload_job(&self.config, &job.key) {
++                tracing::warn!("failed to retire skipped upload intent: {error:#}");
++            }
++            return Response::ok();
++        }
++
+         tracing::debug!(
+             crate_name = job.crate_name,
+             key = key_short,
+@@ -9385,6 +9412,7 @@ fn fetch_daemon_health(config: &Config) -> Result<DaemonHealth> {
+             version: health.build,
+             build_epoch: health.revision,
+             remote_readonly: None,
++            remote_anonymous: None,
+         });
+     }
+     let response = send_request_with_timeout(
+@@ -9409,6 +9437,38 @@ pub(crate) fn daemon_remote_readonly(config: &Config) -> Option<bool> {
+     parse_daemon_health(&response).ok()?.remote_readonly
+ }
+ 
++/// How the daemon at `config`'s socket treats remote uploads, from one
++/// health round trip. Both flags are `false` when no daemon answers or it
++/// predates the fields. Never starts, drains or replaces a daemon.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub(crate) struct DaemonUploadMode {
++    /// The daemon keeps the read-only setting it started with.
++    pub readonly: bool,
++    /// The daemon's backend skips writes for lack of credentials.
++    pub anonymous: bool,
++}
++
++impl DaemonUploadMode {
++    fn from_health(health: &DaemonHealth) -> Self {
++        DaemonUploadMode {
++            readonly: health.remote_readonly == Some(true),
++            anonymous: health.remote_anonymous == Some(true),
++        }
++    }
++}
++
++pub(crate) fn daemon_upload_mode(config: &Config) -> DaemonUploadMode {
++    send_request_with_timeout(
++        &config.socket_path(),
++        &Request::Health,
++        Duration::from_secs(2),
++    )
++    .ok()
++    .and_then(|response| parse_daemon_health(&response).ok())
++    .map(|health| DaemonUploadMode::from_health(&health))
++    .unwrap_or_default()
++}
++
+ fn parse_daemon_health(response: &str) -> Result<DaemonHealth> {
+     let response: Response = serde_json::from_str(response)?;
+     anyhow::ensure!(response.ok, "daemon rejected readiness check");
+diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
+index 971cbcf..29bb166 100644
+--- a/src/daemon/tests.rs
++++ b/src/daemon/tests.rs
+@@ -2185,6 +2185,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+                     version: VERSION.into(),
+                     build_epoch: build_epoch(),
+                     remote_readonly: None,
++                    remote_anonymous: None,
+                 }),
+                 ..Response::ok()
+             },
+@@ -2196,6 +2197,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+                     version: "0.0.1".into(),
+                     build_epoch: 1,
+                     remote_readonly: None,
++                    remote_anonymous: None,
+                 }),
+                 ..Response::ok()
+             },
+@@ -2207,6 +2209,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+                     version: String::new(),
+                     build_epoch: 1,
+                     remote_readonly: None,
++                    remote_anonymous: None,
+                 }),
+                 ..Response::ok()
+             },
+@@ -2218,6 +2221,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+                     version: "999.0.0".into(),
+                     build_epoch: 1,
+                     remote_readonly: None,
++                    remote_anonymous: None,
+                 }),
+                 ..Response::ok()
+             },
+@@ -5358,6 +5362,7 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
+             version: "v1".into(),
+             build_epoch: 7,
+             remote_readonly: None,
++            remote_anonymous: None,
+         }
+     );
+     for response in [
+@@ -5366,6 +5371,15 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
+     ] {
+         assert_eq!(parse_daemon_health(response).unwrap().build_epoch, 0);
+     }
++    assert_eq!(
++        parse_daemon_health(
++            r#"{"ok":true,"health":{"version":"v1","build_epoch":7,"remote_anonymous":true}}"#
++        )
++        .unwrap()
++        .remote_anonymous,
++        Some(true),
++        "health from a newer daemon keeps its anonymity report"
++    );
+     assert_eq!(
+         serde_json::to_string(&Request::Health).unwrap(),
+         r#""health""#
+@@ -5373,6 +5387,92 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
+     assert!(!Request::Health.is_build_activity());
+ }
+ 
++#[test]
++fn health_reports_the_memoized_backend_anonymity() {
++    // `handle_health` answers from the memoized backend without touching the
++    // store: anonymous once an anonymous backend was built, signed for a
++    // normal one, unknown before anything built one.
++    let remote_anonymous = |daemon: &Daemon| {
++        daemon
++            .handle_request_sync(&Request::Health)
++            .health
++            .expect("health response carries health")
++            .remote_anonymous
++    };
++
++    let dir = tempfile::tempdir().unwrap();
++    let daemon = Daemon::new(test_config(dir.path()));
++    assert_eq!(remote_anonymous(&daemon), None);
++
++    let dir = tempfile::tempdir().unwrap();
++    let signed = Daemon::new(test_config(dir.path()));
++    assert!(
++        signed
++            .remote_backend
++            .set(Arc::new(crate::remote_backend::memory_backend()))
++            .is_ok(),
++        "inject mock backend"
++    );
++    assert_eq!(remote_anonymous(&signed), Some(false));
++
++    let dir = tempfile::tempdir().unwrap();
++    let anonymous = Daemon::new(test_config(dir.path()));
++    assert!(
++        anonymous
++            .remote_backend
++            .set(Arc::new(crate::remote_backend::memory_backend_anonymous()))
++            .is_ok(),
++        "inject mock backend"
++    );
++    assert_eq!(remote_anonymous(&anonymous), Some(true));
++}
++
++#[test]
++fn upload_mode_from_health_maps_all_three_states() {
++    // `daemon_upload_mode` reads one health round trip; the mapping itself
++    // is pure, so pin it directly: set means what it says, missing means
++    // "not skipping" (unreachable and predating daemons).
++    let health = |readonly: Option<bool>, anonymous: Option<bool>| DaemonHealth {
++        version: String::new(),
++        build_epoch: 0,
++        remote_readonly: readonly,
++        remote_anonymous: anonymous,
++    };
++    assert_eq!(
++        DaemonUploadMode::from_health(&health(None, None)),
++        DaemonUploadMode::default()
++    );
++    assert_eq!(
++        DaemonUploadMode::from_health(&health(Some(false), Some(false))),
++        DaemonUploadMode::default()
++    );
++    assert_eq!(
++        DaemonUploadMode::from_health(&health(Some(true), Some(false))),
++        DaemonUploadMode {
++            readonly: true,
++            anonymous: false,
++        }
++    );
++    assert_eq!(
++        DaemonUploadMode::from_health(&health(Some(false), Some(true))),
++        DaemonUploadMode {
++            readonly: false,
++            anonymous: true,
++        }
++    );
++}
++
++#[test]
++fn upload_mode_defaults_when_no_daemon_answers() {
++    // Nothing listens on a fresh tempdir socket: no round trip, both flags
++    // false. Synchronous on purpose — the real call never starts a daemon.
++    let dir = tempfile::tempdir().unwrap();
++    assert_eq!(
++        daemon_upload_mode(&test_config(dir.path())),
++        DaemonUploadMode::default()
++    );
++}
++
+ #[tokio::test]
+ async fn readiness_roundtrip_does_not_wait_for_the_store() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -7213,6 +7313,84 @@ async fn test_do_upload_failure_records_v3_transfer_timestamps() {
+     assert_v3_transfer_timestamps(&latest_transfer(&daemon));
+ }
+ 
++#[tokio::test]
++async fn test_do_upload_counts_anonymous_skip_as_skipped() {
++    // An anonymous backend skips every write without touching the network,
++    // so do_upload must count the skip where skipped uploads are counted —
++    // not as a completed upload. It records no bytes and no transfer event,
++    // writes nothing remote, and retires the intent. The key cache stays
++    // untouched by construction: the skip returns before `note_key_present`.
++    let dir = tempfile::tempdir().unwrap();
++    let mut config = test_config(dir.path());
++    config.remote = Some(test_remote_config());
++    let key = test_cache_key("anonymous-upload");
++    seed_store_entry(&config, &key, "serde", dir.path());
++    let entry_dir = config.store_dir().join(&key);
++
++    let client: Arc<dyn crate::remote_backend::RemoteBackend> =
++        Arc::new(crate::remote_backend::memory_backend_anonymous());
++    let daemon = Arc::new(Daemon::new(config));
++    assert!(
++        daemon.remote_backend.set(client.clone()).is_ok(),
++        "inject mock backend"
++    );
++
++    let resp = daemon
++        .do_upload(&UploadJob {
++            key: key.clone(),
++            entry_dir: entry_dir.to_string_lossy().into_owned(),
++            crate_name: "serde".into(),
++            client_epoch: 0,
++            client_version: None,
++        })
++        .await;
++
++    assert!(
++        resp.ok,
++        "an anonymous skip is a terminal no-op ok: {resp:?}"
++    );
++    assert_eq!(
++        daemon
++            .transfer_counters
++            .uploads_skipped
++            .load(Ordering::Relaxed),
++        1
++    );
++    assert_eq!(
++        daemon
++            .transfer_counters
++            .uploads_completed
++            .load(Ordering::Relaxed),
++        0
++    );
++    assert_eq!(
++        daemon
++            .transfer_counters
++            .bytes_uploaded
++            .load(Ordering::Relaxed),
++        0
++    );
++    assert!(
++        daemon
++            .recent_transfers
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .is_empty(),
++        "a skipped upload records no transfer event"
++    );
++    assert!(
++        !client
++            .head(&test_pack_object_key(&key, "serde"))
++            .await
++            .unwrap(),
++        "an anonymous upload must write nothing remote"
++    );
++    assert!(
++        !upload_spool_path(&daemon.config, &key).exists(),
++        "a skipped upload retires its intent"
++    );
++}
++
+ #[tokio::test]
+ async fn test_handle_build_started_falls_back_to_local_planning() {
+     // With a remote configured but no planner endpoint (resolve_prefetch_plan
+diff --git a/src/daemon_lifecycle.rs b/src/daemon_lifecycle.rs
+index b618c56..61c166a 100644
+--- a/src/daemon_lifecycle.rs
++++ b/src/daemon_lifecycle.rs
+@@ -124,6 +124,7 @@ fn observe(config: &Config, deadline: Instant) -> Result<ObservedOwner> {
+                     version: health.build,
+                     build_epoch: health.revision,
+                     remote_readonly: None,
++                    remote_anonymous: None,
+                 })
+             } else {
+                 ObservedOwner::Pending
+diff --git a/src/remote_backend.rs b/src/remote_backend.rs
+index 0acd21a..171a248 100644
+--- a/src/remote_backend.rs
++++ b/src/remote_backend.rs
+@@ -211,6 +211,13 @@ pub trait RemoteBackend: Send + Sync {
+     fn credential_source(&self) -> Option<String> {
+         None
+     }
++
++    /// Whether this backend skips every write without touching the network
++    /// because it has no credentials (anonymous mode). `false` for
++    /// transports that always attempt their writes.
++    fn is_anonymous(&self) -> bool {
++        false
++    }
+ }
+ 
+ /// OpenDAL-backed object transport.
+@@ -443,6 +450,16 @@ pub(crate) fn memory_backend() -> OpenDalBackend {
+     OpenDalBackend::new(operator, "memory://test".to_string())
+ }
+ 
++/// An offline backend that skips writes for lack of credentials, for tests
++/// of the anonymous upload path: `HEAD` misses in memory and every write
++/// returns without touching the network.
++#[cfg(test)]
++pub(crate) fn memory_backend_anonymous() -> OpenDalBackend {
++    let mut backend = memory_backend();
++    backend.anonymous = true;
++    backend
++}
++
+ #[cfg(test)]
+ pub(crate) fn memory_backend_with_download_budget(kib: u32) -> OpenDalBackend {
+     let mut backend = memory_backend();
+@@ -795,6 +812,10 @@ impl RemoteBackend for OpenDalBackend {
+     fn credential_source(&self) -> Option<String> {
+         self.credentials.as_ref()?.source()
+     }
++
++    fn is_anonymous(&self) -> bool {
++        self.anonymous
++    }
+ }
+ 
+ /// Whether `error` came from signing the request, which happens before it is
+@@ -1633,6 +1654,10 @@ impl RemoteBackend for PullRequestBackend {
+     fn describe(&self, key: &str) -> String {
+         self.inner.describe(key)
+     }
++
++    fn is_anonymous(&self) -> bool {
++        self.inner.is_anonymous()
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -3439,6 +3464,16 @@ mod tests {
+         assert_eq!(memory_backend().credential_source(), None);
+     }
+ 
++    #[test]
++    fn anonymity_reports_whether_writes_are_skipped() {
++        // `GetOnly` keeps the trait default (`false`): it always attempts
++        // its writes. A plain memory backend signs nothing but still
++        // attempts writes, so it is not anonymous either.
++        assert!(!GetOnly.is_anonymous());
++        assert!(!memory_backend().is_anonymous());
++        assert!(memory_backend_anonymous().is_anonymous());
++    }
++
+     /// Hold every S3 credential source empty while the backend builds and
+     /// reads, so the probe finds nothing: explicit keys, the selected
+     /// profile and its files, web identity, ECS, and the EC2 metadata
+-- 
+2.55.0
+

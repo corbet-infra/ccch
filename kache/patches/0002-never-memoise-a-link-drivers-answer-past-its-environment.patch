@@ -1,0 +1,226 @@
+From bb01d88155ac14be1e085bbccba3a3a746e0d129 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 01:20:00 +0100
+Subject: [PATCH] cache-key: never memoise a link driver's answer past its
+ environment
+
+A linked unit's key folds the first line of `<-C linker or cc> --version`.
+kache memoised that line in `<store>/probes/linker-ver-*.txt` under the
+driver's canonical path and mtime. The answer is the driver's, and a driver
+may take it from the invocation's environment: a link driver that only
+swaps the linker forwards `--version` to the `cc` that `CC` names or that
+it finds on `PATH`. One store then served the first banner it ever probed
+to every later environment. A store shared by a host build (Arch gcc 16.2)
+and a check-shell build (nix gcc 15.3) keyed both with whichever came
+first: the check-shell's linked units matched nothing they should, and two
+environments with different C drivers could share one key (a false hit).
+
+Probe the identity for every linked output instead. No memo key can name
+everything a program may read; the probe is one spawn per linked output,
+next to the link it keys.
+
+The CRT and linker placement memos already key on PATH and the variables
+that steer a GCC or Clang search. A forwarding driver also reads CC to
+choose the compiler whose `-print-file-name=` and `-print-search-dirs`
+answer, so CC joins their key material (linux-crt-placements-v3).
+
+Tests: a forwarding driver's identity follows PATH from one call to the
+next and writes no linker-ver memo (the memoised version returned the
+first environment's banner); the placement memos differ under another CC.
+---
+ src/cache_key.rs       | 22 ++++++++++-----
+ src/cache_key/tests.rs | 61 ++++++++++++++++++++++++++++++++++++++++++
+ src/native_link_key.rs | 40 +++++++++++++++++++++++++--
+ 3 files changed, 115 insertions(+), 8 deletions(-)
+
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index d13687a..c7517d3 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -11775,21 +11775,32 @@ fn is_bundled_rust_lld(linker: &Path, gcc_ld: &Path) -> bool {
+     }
+ }
+ 
+-/// Get linker identity string for cache key, with file-based caching.
++/// Get linker identity string for cache key (never memoised, see
++/// [`get_linker_identity_for`]).
+ #[cfg(all(test, unix))]
+ fn get_linker_identity(args: &RustcArgs) -> Option<String> {
+     get_linker_identity_for(args, &InvocationEnv::capture())
+ }
+ 
++/// The generic linker identity: the first line of `<-C linker or cc> --version`,
++/// asked anew for every linked output.
++///
++/// It is never memoised. The answer is the DRIVER's, and a driver may derive
++/// it from the invocation's environment: a wrapper that forwards `--version`
++/// to the `cc` it finds on `PATH` or names in `CC` (a link driver that only
++/// swaps the linker, a compiler-cache shim) answers for a different compiler
++/// in every environment while its own file stays the same. A memo keyed by the
++/// driver's path and mtime served the first banner it ever saw to every later
++/// environment: two environments with different C drivers shared one identity
++/// (a false hit through a shared store), and a store that first saw one of them
++/// keyed the other's linked units with the wrong banner. No memo key can name
++/// everything a program may read; the probe is one spawn per linked output,
++/// beside the link it keys.
+ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) -> Option<String> {
+     let _trace = crate::phase_trace::phase("linker_identity");
+     let linker = args.get_codegen_opt("linker").unwrap_or("cc");
+     let resolved = env.resolve_program(Path::new(linker))?;
+ 
+-    if let Some(cached) = read_tool_version_cache_for(&resolved, "linker-ver", env) {
+-        return Some(cached);
+-    }
+-
+     let output = env
+         .command(&resolved)
+         .ok()?
+@@ -11799,7 +11810,6 @@ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) ->
+ 
+     let version = String::from_utf8_lossy(&output.stdout);
+     let first_line = version.lines().next()?.to_string();
+-    write_tool_version_cache_for(&resolved, "linker-ver", &first_line, env);
+     Some(first_line)
+ }
+ 
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index 8d9805f..cec513f 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -20109,6 +20109,67 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
+     assert_eq!(missing, None, "a linker that cannot run has no identity");
+ }
+ 
++/// A driver that forwards `--version` to the `cc` its environment selects (a
++/// link driver that only swaps the linker) answers for that compiler, so the
++/// identity follows the environment. A memo keyed by the driver file served
++/// the first environment's banner to every later one: two C drivers, one key.
++#[cfg(unix)]
++#[test]
++fn a_forwarding_drivers_linker_identity_follows_the_environment_not_a_memo() {
++    let _lock = key_test_lock();
++    let dir = tempfile::tempdir().unwrap();
++    let store = dir.path().join("store");
++    // SAFETY: the key test lock serialises environment edits.
++    unsafe { std::env::set_var("KACHE_CACHE_DIR", &store) };
++    let driver = dir.path().join("link-driver");
++    kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexec cc \"$@\"\n");
++    for (host, banner) in [("host", "cc (GCC) 16.2.1"), ("shell", "gcc (GCC) 15.3.0")] {
++        let bin = dir.path().join(host);
++        std::fs::create_dir(&bin).unwrap();
++        kache_fs::testutil::write_executable(
++            &bin.join("cc"),
++            format!("#!/bin/sh\necho '{banner}'\n"),
++        );
++    }
++    let args = RustcArgs::parse(&[
++        "rustc".to_string(),
++        "src/main.rs".to_string(),
++        "-C".to_string(),
++        format!("linker={}", driver.display()),
++    ])
++    .unwrap();
++    let identity_in = |bin: &str| {
++        let mut env = InvocationEnv::capture();
++        env.set("PATH", dir.path().join(bin));
++        get_linker_identity_for(&args, &env)
++    };
++    let host = identity_in("host");
++    let shell = identity_in("shell");
++    let host_again = identity_in("host");
++    let memos = std::fs::read_dir(store.join("probes"))
++        .map(|entries| {
++            entries
++                .filter_map(Result::ok)
++                .filter(|entry| {
++                    entry
++                        .file_name()
++                        .to_string_lossy()
++                        .starts_with("linker-ver")
++                })
++                .count()
++        })
++        .unwrap_or(0);
++    unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
++    assert_eq!(host.as_deref(), Some("cc (GCC) 16.2.1"));
++    assert_eq!(
++        shell.as_deref(),
++        Some("gcc (GCC) 15.3.0"),
++        "the second environment's cc, not the first banner probed"
++    );
++    assert_eq!(host_again, host);
++    assert_eq!(memos, 0, "the identity is never memoised");
++}
++
+ #[test]
+ fn a_key_that_read_an_undeclared_variable_is_refused() {
+     let env = crate::key_env::KeyEnv::from_parts([("RUSTFLAGS", "-a")], None);
+diff --git a/src/native_link_key.rs b/src/native_link_key.rs
+index f65eac5..9657f2d 100644
+--- a/src/native_link_key.rs
++++ b/src/native_link_key.rs
+@@ -157,10 +157,16 @@ struct CrtPlacementMemo {
+ /// Variables that change where a GCC or Clang driver looks for files.
+ const CRT_SEARCH_ENV: &[&str] = &["LIBRARY_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH"];
+ 
++/// Variables a forwarding driver reads to choose the compiler it runs. A link
++/// driver that only swaps the linker answers `-print-file-name=` and
++/// `-print-search-dirs` with the compiler `CC` names, so the same driver file
++/// places differently, under the same `PATH`, when `CC` names another one.
++const FORWARDING_DRIVER_ENV: &[&str] = &["CC"];
++
+ fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<(PathBuf, String)> {
+     let canonical = std::fs::canonicalize(driver).ok()?;
+     let metadata = std::fs::metadata(&canonical).ok()?;
+-    let mut material = Material::new("linux-crt-placements-v2");
++    let mut material = Material::new("linux-crt-placements-v3");
+     // Both spellings: a driver that dispatches on its own name (`ccache`,
+     // `clang` via `aarch64-linux-gnu-clang`) canonicalizes to one binary and
+     // places differently under each name.
+@@ -168,7 +174,7 @@ fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<(PathBuf, Str
+     material.push(canonical.as_os_str().as_encoded_bytes());
+     material.push(&metadata.len().to_le_bytes());
+     material.push(&crate::cache_key::metadata_mtime_ns(&metadata).to_le_bytes());
+-    for name in CRT_SEARCH_ENV {
++    for name in CRT_SEARCH_ENV.iter().chain(FORWARDING_DRIVER_ENV) {
+         material.push(name.as_bytes());
+         material.push(
+             &env.var_os(name)
+@@ -3216,6 +3222,36 @@ done
+         assert!(place(&[&gone]).is_err());
+     }
+ 
++    /// The CRT and linker placement memos are keyed by the compiler a
++    /// forwarding driver selects through `CC`: under the same `PATH` and the
++    /// same driver file, another `CC` is another placement.
++    #[cfg(unix)]
++    #[test]
++    fn placement_memos_are_keyed_by_the_compiler_cc_names() {
++        let directory = tempfile::tempdir().unwrap();
++        let root = directory.path().canonicalize().unwrap();
++        let driver = root.join("link-driver");
++        kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexit 0\n");
++        let with_cc = |cc: &str| {
++            InvocationEnv::from_parts(
++                [("PATH", "/bin"), ("CC", cc)],
++                Some(root.clone()),
++                None,
++                root.clone(),
++            )
++        };
++        let digest = |cc: &str| crt_memo_material(&driver, &with_cc(cc)).unwrap().1;
++        assert_ne!(digest("gcc"), digest("clang"));
++        assert_eq!(digest("gcc"), digest("gcc"));
++        let selection = LinkerSelection::from_words(&words(&[])).unwrap();
++        let linker = |cc: &str| {
++            linker_memo_digest(&driver, &selection, &with_cc(cc))
++                .unwrap()
++                .1
++        };
++        assert_ne!(linker("gcc"), linker("clang"));
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn location_stamps_include_the_candidates_unix_mode() {

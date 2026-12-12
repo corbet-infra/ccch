@@ -1,5 +1,9 @@
 # ccch — the cache edge
 
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
 One S3 bucket (the *store*) holds the complete copy of every cache. Each site runs an **edge**: an
 S3 endpoint for build tools (kache, sccache, Celler, …) that keeps hot copies on local disk. A write
 is acknowledged once it is complete on the edge's disk, and reaches the store in the background. A
@@ -318,9 +322,47 @@ cargo clippy
 
 The dependencies are in `Cargo.toml`. Continuous integration is declared in `.ci/ccid.toml`: the
 `rust` check runs `cargo fmt`, `cargo test` and `cargo clippy` on the `stable` toolchain. The
-Forgejo workflow `.forgejo/workflows/ci.yml` runs the `verify` job, which hands over to
-`.ci/run-cached.sh`; that script installs the toolchain, renders the manifest and runs the selected
-checks with a content-keyed result cache.
+Forgejo workflow `.forgejo/workflows/ci.yml` runs the `verify` job, which runs the declared checks
+(`ccid:run-declared-checks`).
+
+## kache: the compiler cache, with our patches
+
+This repository is also the home of the build of [kache](https://github.com/kunobi-ninja/kache), the
+third-party Rust, C and C++ compiler cache that talks to the edge. We carry patches to it; this
+package compiles upstream's exact source with them and publishes the result as a release.
+
+| File | What it is |
+|---|---|
+| `kache/upstream.toml` | The upstream repository, tag and one exact commit. The release build fetches that commit and refuses anything else. |
+| `kache/pyproject.toml` | The release number (not a Python project: the one file a release table can read a version from). It equals upstream's version of the pinned source; the build refuses a mismatch. |
+| `kache/patches/` | The patches, applied in file name order. |
+| `.ci/release-build-kache.sh` | The release build: fetch, apply, compile, check. |
+
+The patches (unchanged from the ones the fleet has run), and whether the current upstream release
+(v2.5.1) has them:
+
+| Patch | What it changes | In upstream v2.5.1 |
+|---|---|---|
+| 0001 | Native-link tools are keyed by release identity, not by file bytes | No (upstream's own placement change, #1663, touches the same code; the patch no longer applies) |
+| 0002 | A link driver's answer is never remembered past its environment | No (the memo is still read) |
+| 0003 | An index on the blob sizes, for the size check after every upload | No |
+| 0004 | A native link is keyed on the Nix cc wrapper's `NIX_LDFLAGS` | No (applies cleanly) |
+| 0005 | Without credentials the S3 remote reads unsigned and skips every write | No (only a test helper) |
+| 0006 | Skipped anonymous uploads are counted as skipped; `doctor` names the anonymity | No |
+| 0007 | An empty credential chain never spawns a shared daemon; the service refuses it | No |
+
+### Releases
+
+A release is the product `kache` (`[release.kache]` in `.ci/ccid.toml`): dispatch the workflow
+`release-kache` on `main`. It builds two static x86_64 Linux programs (musl), `kache` and
+`kache-engine`, and publishes them as `kache-v<version>-x86_64-unknown-linux-musl` and
+`kache-engine-v<version>-x86_64-unknown-linux-musl` beside `SHA256SUMS`, in the release tagged
+`kache-v<version>`. A deployment takes the files by version and checksum. Nothing is compiled on a
+commit.
+
+To move to a newer upstream release: change the tag and commit in `kache/upstream.toml` and the
+version in `kache/pyproject.toml`, re-base the patches (`git apply` each in order on the new source;
+drop the ones upstream has taken), and dispatch the release.
 
 ## Deployment
 

@@ -1,0 +1,73 @@
+From bb2c6165e3cb514fe74f4ae3b4f2ece132d45c77 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Thu, 19 Nov 2026 11:19:52 +0100
+Subject: [PATCH] store: index blob sizes
+
+The daemon asks physical_size (SUM(blobs.size)) after every upload, before the size-pressure decision: a scan of every blob row and its 64-character hash. An index on blobs(size) answers it from a narrow b-tree; blobs_at_least (about two fifths of the blobs pass its 64 KiB floor) keeps its table scan (NOT INDEXED), which is five times faster than the index there.
+
+INDEX_SCHEMA_GENERATION 17. The pending-durability index of the earlier form of this patch is upstream's own now (idx_entries_durability_pending, generation 14).
+---
+ crates/kache-store/src/store.rs | 26 +++++++++++++++++---------
+ 1 file changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/crates/kache-store/src/store.rs b/crates/kache-store/src/store.rs
+index 6be82c8..08589c8 100644
+--- a/crates/kache-store/src/store.rs
++++ b/crates/kache-store/src/store.rs
+@@ -1871,6 +1871,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
+         "CREATE INDEX IF NOT EXISTS idx_entries_crate_name ON entries(crate_name);
+          CREATE INDEX IF NOT EXISTS idx_entries_crate_unit ON entries(crate_name, unit_id);",
+     )?;
++    // [`PHYSICAL_SIZE`] runs before every size-pressure decision, which the
++    // daemon makes after each upload. Summing a narrow index of sizes reads a
++    // fraction of the pages the blob rows, with their hex hashes, take.
++    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_blobs_size ON blobs(size);")?;
+ 
+     // Post-eviction demand tracking (kunobi-ninja/kache#594).
+     //
+@@ -1983,7 +1987,17 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
+ /// 15: `cc_preprocess_memos.shadowing`. An older release stamps 14 back, so
+ ///    the open also checks for the column.
+ /// 16: `cc_header_macros`, checked for the same reason.
+-const INDEX_SCHEMA_GENERATION: i64 = 16;
++/// 17: `idx_blobs_size`, so the size check stops scanning every blob row.
++const INDEX_SCHEMA_GENERATION: i64 = 17;
++
++/// Registered blob bytes, summed over `idx_blobs_size`.
++const PHYSICAL_SIZE: &str = "SELECT COALESCE(SUM(size), 0) FROM blobs";
++
++/// Blobs of at least `?1` bytes, read by a scan of the table. About two
++/// fifths of a store's blobs reach the 64 KiB floor target dedup asks for,
++/// so `idx_blobs_size` would add a lookup per row for each hash: five times
++/// slower on a store of 140,725 blobs.
++const BLOBS_AT_LEAST: &str = "SELECT hash, size FROM blobs NOT INDEXED WHERE size >= ?1";
+ 
+ /// Raise the refcount of every blob `cache_key` maps to at least the
+ /// references all mappings hold on it. Run before giving this key's
+@@ -4807,20 +4821,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
+     /// dir: SQLite, meta.json files, and any blob whose best-effort unlink
+     /// was deferred sit outside this sum.
+     pub fn physical_size(&self) -> Result<u64> {
+-        let size: i64 =
+-            self.db
+-                .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
+-                    row.get(0)
+-                })?;
++        let size: i64 = self.db.query_row(PHYSICAL_SIZE, [], |row| row.get(0))?;
+         Ok(size as u64)
+     }
+ 
+     /// Every indexed blob of at least `min_size` bytes, as `(hash, size)`.
+     /// One query, where listing the blob directories would stat every file.
+     pub fn blobs_at_least(&self, min_size: u64) -> Result<Vec<(String, u64)>> {
+-        let mut stmt = self
+-            .db
+-            .prepare("SELECT hash, size FROM blobs WHERE size >= ?1")?;
++        let mut stmt = self.db.prepare(BLOBS_AT_LEAST)?;
+         let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
+             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+         })?;
+-- 
+2.55.0
+

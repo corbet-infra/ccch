@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "generator": "ccid render v1",
+  "tool_revision": "",
+  "manifest_sha256": "41ae304e2e561cef66a8d5fc93f711ee19e961363434f7563beb857523937e07",
+  "jobs": {
+    "release-kache": {
+      "job": "release-kache",
+      "scheduler": "forgejo",
+      "checks": [
+        "kache-release-build"
+      ],
+      "workflow": "release-kache",
+      "command": [
+        "ccid:release-build"
+      ],
+      "runs_on": "linux",
+      "events": [
+        "manual"
+      ]
+    },
+    "release-kache-promote": {
+      "job": "release-kache-promote",
+      "scheduler": "forgejo",
+      "checks": [],
+      "workflow": "release-kache",
+      "command": [
+        "ccid:release-promote"
+      ],
+      "runs_on": "linux",
+      "events": [
+        "manual"
+      ]
+    },
+    "verify": {
+      "job": "verify",
+      "scheduler": "forgejo",
+      "checks": [
+        "rust",
+        "portable-paths"
+      ],
+      "workflow": "ci",
+      "command": [
+        "ccid:run-declared-checks"
+      ],
+      "runs_on": "linux",
+      "archive_inputs": true
+    }
+  }
+}

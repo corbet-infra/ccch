@@ -1,0 +1,7 @@
+# The third-party source this package builds: one exact upstream commit, never a branch.
+# The release build fetches `commit`, refuses anything else, applies kache/patches/*.patch in file name order and
+# compiles the result. Moving to a newer upstream release changes these three lines and kache/pyproject.toml together
+# and re-bases the patches.
+repository = "https://github.com/kunobi-ninja/kache"
+tag = "v2.2.0"
+commit = "c23fcf46c3700b9315754ce135695310af521b25"

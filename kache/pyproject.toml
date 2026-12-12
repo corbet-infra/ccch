@@ -1,0 +1,7 @@
+# Not a Python project: the one file ccid reads the release number of the kache package from (a release table can read a
+# version only from a Cargo.toml, a package.json or a pyproject.toml; [release.kache] version in .ci/ccid.toml names this one).
+# The number is upstream's version of the pinned source (kache/upstream.toml). The release build refuses a pin whose
+# version differs from it, so moving to a newer upstream release changes both in one commit.
+[project]
+name = "kache"
+version = "2.2.0"

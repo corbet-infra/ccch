@@ -1,0 +1,3 @@
+kache/patches/*.patch person the authorship header of each patch, as git writes it: the commit identity every repository uses
+kache/patches/*.patch mail the authorship header of each patch, as git writes it: the commit identity every repository uses
+kache/patches/0001-key-native-link-tools-by-release-identity.patch date rustc version banners in a test fixture of the patch

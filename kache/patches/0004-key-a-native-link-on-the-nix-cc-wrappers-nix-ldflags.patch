@@ -1,0 +1,227 @@
+From 44900fe5b12ef770778e70d3b2b698e37002c725 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 08:22:23 +0100
+Subject: [PATCH] cache-key: key a native link on the Nix cc wrapper's
+ NIX_LDFLAGS
+
+Inside a Nix shell the C driver is the Nix cc wrapper, and it hands
+NIX_LDFLAGS to whichever linker runs (rust-lld, Wild, mold, ld.bfd): its -L
+directories choose the libraries a link resolves and its -rpath entries are
+written into the output's RUNPATH. No rustc argument names either, so a linked
+unit's key did not change with them. A shell that gained an rpath (or lost a
+library directory) was served the linked units of the shell before it: a
+binary whose RUNPATH named no library directory, or another shell's.
+
+Fold NIX_LDFLAGS into the native Linux link key (field nix_ldflags.v1) when it
+is set and not empty. Repeated -L directories are folded to their first
+occurrence, written -L<dir>: a shell merged from several shells (mkShell
+inputsFrom) repeats every input's -L once per merged shell and links exactly
+like each of its parts. Every other word stays, a repeated -rpath included.
+A link outside a Nix shell, an rlib and a cross-target link keep their keys.
+
+Tests: the flags re-key a linked bin (another -rpath, another -L, set vs
+unset); repeated -L, the `-L dir` spelling and an empty value keep the key; a
+repeated -rpath re-keys; rlibs and cross links ignore the flags; the
+normalisation itself.
+---
+ src/cache_key.rs       |  48 +++++++++++++++++++
+ src/cache_key/tests.rs | 103 +++++++++++++++++++++++++++++++++++++++++
+ src/key_env.rs         |   1 +
+ 3 files changed, 152 insertions(+)
+
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index c7517d3..dd4ad26 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -11044,6 +11044,36 @@ where
+     Ok(())
+ }
+ 
++/// `NIX_LDFLAGS` as the link sees it: its words in order, each library search
++/// directory written `-L<dir>` and kept at its first occurrence only. A
++/// repeated `-L` changes nothing a linker does, and a shell merged from
++/// several shells (mkShell `inputsFrom`) repeats every input's `-L` once per
++/// merged shell, so the merged shell and each of its parts key a link alike.
++/// Every other word, a repeated `-rpath` entry included, stays: it reaches
++/// the output.
++fn normalized_nix_ldflags(raw: &str) -> String {
++    let mut seen = std::collections::HashSet::new();
++    let mut out: Vec<Cow<'_, str>> = Vec::new();
++    let mut words = raw.split_ascii_whitespace();
++    while let Some(word) = words.next() {
++        let dir = match word.strip_prefix("-L") {
++            Some("") => match words.next() {
++                Some(dir) => dir,
++                None => break,
++            },
++            Some(dir) => dir,
++            None => {
++                out.push(Cow::Borrowed(word));
++                continue;
++            }
++        };
++        if seen.insert(dir) {
++            out.push(Cow::Owned(format!("-L{dir}")));
++        }
++    }
++    out.join(" ")
++}
++
+ /// Fold hashed CRT/startup/libc objects (Linux) and SDK identity (macOS)
+ /// into linked-output keys. Injected probes keep the gating testable without
+ /// running host tools.
+@@ -11135,6 +11165,24 @@ where
+             args.crate_name.as_deref().unwrap_or("unknown"),
+             linker
+         );
++        // A Nix cc-wrapper driver (a nix-shell, a CI check-shell) hands
++        // NIX_LDFLAGS to whichever linker runs (rust-lld, Wild, mold, ld.bfd):
++        // its -L directories choose the libraries and its -rpath entries are
++        // written into the output's RUNPATH, and no rustc argument names them.
++        // Folded only when set, so a link outside such an environment keeps
++        // its key.
++        if let Some(flags) = env
++            .var("NIX_LDFLAGS")
++            .map(|flags| normalized_nix_ldflags(&flags))
++            .filter(|flags| !flags.is_empty())
++        {
++            fold_field(hasher, b"nix_ldflags.v1:", flags.as_bytes());
++            tracing::trace!(
++                "[key:{}] nix_ldflags={}",
++                args.crate_name.as_deref().unwrap_or("unknown"),
++                flags
++            );
++        }
+     }
+ 
+     if running_on_macos && host.split('-').any(|component| component == "darwin") {
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index cec513f..d63df3c 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -489,6 +489,109 @@ fn runtime_fold_key(
+     Ok(hasher.finalize().to_hex().to_string())
+ }
+ 
++/// The native-link fold of one linked output under `NIX_LDFLAGS` (unset with
++/// `None`), every probe fixed.
++fn nix_ldflags_fold_key(args: &RustcArgs, nix_ldflags: Option<&str>) -> String {
++    let mut hasher = blake3::Hasher::new();
++    hasher.update(b"base-key");
++    fold_native_link_runtime_identity(
++        &mut hasher,
++        args,
++        GNU_RUSTC_VERSION,
++        true,
++        false,
++        |_| Ok(BTreeMap::from([("crt1.o".to_string(), "aaa".to_string())])),
++        |_, _| Ok("ld: GNU ld 2.46".to_string()),
++        |_| Ok(String::new()),
++        &KeyEnv::from_parts(nix_ldflags.map(|flags| ("NIX_LDFLAGS", flags)), None),
++    )
++    .unwrap();
++    hasher.finalize().to_hex().to_string()
++}
++
++#[test]
++fn a_nix_shells_link_flags_key_the_native_link() {
++    // A check-shell's cc wrapper writes NIX_LDFLAGS' -rpath entries into the
++    // RUNPATH of whatever it links; a link keyed without them served a binary
++    // with another shell's (or no) library path.
++    let bin = parsed_linked_bin(None);
++    let unset = nix_ldflags_fold_key(&bin, None);
++    let shell = nix_ldflags_fold_key(
++        &bin,
++        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/a-libcxx/lib"),
++    );
++    let other_rpath = nix_ldflags_fold_key(
++        &bin,
++        Some("-rpath /nix/store/b-libcxx/lib -L/nix/store/a-libcxx/lib"),
++    );
++    let other_dir = nix_ldflags_fold_key(
++        &bin,
++        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/b-libcxx/lib"),
++    );
++    assert_ne!(
++        unset, shell,
++        "a link inside a nix shell must not share the bare link's key"
++    );
++    assert_ne!(
++        shell, other_rpath,
++        "another -rpath entry is another RUNPATH"
++    );
++    assert_ne!(
++        shell, other_dir,
++        "another library directory links other libraries"
++    );
++}
++
++#[test]
++fn repeated_library_dirs_and_empty_nix_ldflags_keep_the_key() {
++    let bin = parsed_linked_bin(None);
++    // A shell merged from three shells repeats each -L three times.
++    assert_eq!(
++        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib  -L/a/lib -L/b/lib")),
++        nix_ldflags_fold_key(
++            &bin,
++            Some("-rpath /r/lib -L/a/lib -L/a/lib -L /b/lib -L/b/lib -L/a/lib")
++        ),
++    );
++    // An empty value is no flags at all: the key of a link outside a shell.
++    assert_eq!(
++        nix_ldflags_fold_key(&bin, Some(" \t")),
++        nix_ldflags_fold_key(&bin, None)
++    );
++    // A repeated -rpath entry is written twice, so it stays.
++    assert_ne!(
++        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib")),
++        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib -rpath /r/lib")),
++    );
++}
++
++#[test]
++fn nix_ldflags_do_not_key_rlibs_or_cross_links() {
++    let rlib = parsed_crate_type("rlib", None);
++    assert_eq!(
++        nix_ldflags_fold_key(&rlib, Some("-rpath /nix/store/a/lib")),
++        nix_ldflags_fold_key(&rlib, None),
++        "an rlib is linked by nobody here; its key must stay shared with every host"
++    );
++    let cross = parsed_linked_bin(Some("aarch64-unknown-linux-gnu"));
++    assert_eq!(
++        nix_ldflags_fold_key(&cross, Some("-rpath /nix/store/a/lib")),
++        nix_ldflags_fold_key(&cross, None),
++    );
++}
++
++#[test]
++fn normalized_nix_ldflags_drops_only_repeated_library_dirs() {
++    assert_eq!(
++        normalized_nix_ldflags(
++            "  -rpath /r/lib -L /a/lib -L/a/lib -L/b/lib -rpath /r/lib -lfoo -L/b/lib "
++        ),
++        "-rpath /r/lib -L/a/lib -L/b/lib -rpath /r/lib -lfoo"
++    );
++    assert_eq!(normalized_nix_ldflags(""), "");
++    assert_eq!(normalized_nix_ldflags("-rpath /r/lib -L"), "-rpath /r/lib");
++}
++
+ #[test]
+ fn native_linux_linked_outputs_key_crt_object_hashes() {
+     let args = parsed_linked_bin(None);
+diff --git a/src/key_env.rs b/src/key_env.rs
+index 587396a..3f43b77 100644
+--- a/src/key_env.rs
++++ b/src/key_env.rs
+@@ -28,6 +28,7 @@ pub(crate) const KEY_ENV_VARS: &[&str] = &[
+     "KACHE_VERIFY_INPUT_PREDICTIONS",
+     "LIBRARY_PATH",
+     "MACOSX_DEPLOYMENT_TARGET",
++    "NIX_LDFLAGS",
+     "OUT_DIR",
+     "RUSTC_BOOTSTRAP",
+     "RUSTFLAGS",
+-- 
+2.55.0
+
