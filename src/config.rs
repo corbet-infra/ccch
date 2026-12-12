@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The name of this edge in read reports (`srv`, `fra-b`, ...).
+    /// The name of this edge in read reports (`edge-a`, `edge-b`, ...).
     pub edge_id: String,
     /// Addresses the S3 endpoint listens on (`127.0.0.1:7090`, `[::]:7090`).
     #[serde(default)]
