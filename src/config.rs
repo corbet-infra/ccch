@@ -317,7 +317,7 @@ mod tests {
 
     fn base() -> &'static str {
         r#"
-edge_id = "srv"
+edge_id = "edge1"
 store_dir = "/tmp/s"
 spool_dir = "/tmp/p"
 [backend]

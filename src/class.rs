@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn publication_group_is_first_component() {
-        assert_eq!(publication_group("motis/2026-11-20.tar.zst"), "motis");
+        assert_eq!(publication_group("example/2001-01-01.tar.zst"), "example");
         assert_eq!(publication_group("single"), "single");
     }
 }

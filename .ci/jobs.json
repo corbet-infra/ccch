@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "9bec692e13831193f97f12e048194d40ceba53db023bb92b7646c4ff594430d8",
+  "manifest_sha256": "754cc2711772e6423cf79b378b15f4eeb714d103636a008440527b453f262519",
   "jobs": {
     "release-celler": {
       "job": "release-celler",
@@ -65,6 +65,7 @@
       "scheduler": "forgejo",
       "checks": [
         "rust",
+        "celler",
         "portable-paths"
       ],
       "workflow": "ci",
