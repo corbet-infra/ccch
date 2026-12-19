@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The files of a celler release, made by the release run (`ccid release build`, product `celler`): the third-party source
+# The files of a celler release, made by the release run (`cidr release build`, product `celler`): the third-party source
 # pinned in celler/upstream.toml (one exact commit, no patches) and the two programs the fleet runs (`cellerd`, the
 # server, and `celler`, the client) compiled as static x86_64 Linux executables (musl, linked by the toolchain's own
 # rust-lld), named <program>-v<version>-x86_64-unknown-linux-musl. The version and the output directory come from the
 # release run; promotion adds SHA256SUMS. The consumer checks the binary it deploys.
 set -euo pipefail
-: "${CCID_RELEASE_DIR:?run by ccid release build}"
-: "${CCID_RELEASE_VERSION:?run by ccid release build}"
+: "${CIDR_RELEASE_DIR:?run by cidr release build}"
+: "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
 
@@ -16,7 +16,7 @@ repository=$(pin upstream.toml repository)
 commit=$(pin upstream.toml commit)
 package_version=$(pin pyproject.toml version)
 [ -n "$repository" ] && [ -n "$commit" ] && [ -n "$package_version" ] || { echo "celler/upstream.toml or celler/pyproject.toml is incomplete" >&2; exit 1; }
-[ "$package_version" = "$CCID_RELEASE_VERSION" ] || { echo "celler/pyproject.toml says $package_version, the release run says $CCID_RELEASE_VERSION" >&2; exit 1; }
+[ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "celler/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -73,7 +73,7 @@ export CFLAGS_x86_64_unknown_linux_musl="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -
 cargo build --locked --release --target "$target" --bin cellerd --bin celler
 
 for bin in cellerd celler; do
-  out="$CCID_RELEASE_DIR/$bin-v${CCID_RELEASE_VERSION}-$target"
+  out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
   install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
   # Each release file must be a static binary that runs anywhere.
   file -b "$out" | grep -q 'static' || { echo "$bin is not statically linked: $(file -b "$out")" >&2; exit 1; }

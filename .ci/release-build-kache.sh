@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# The files of a kache release, made by the release run (`ccid release build`, product `kache`): the third-party source
+# The files of a kache release, made by the release run (`cidr release build`, product `kache`): the third-party source
 # pinned in kache/upstream.toml (one exact commit), the patches of kache/patches applied in file name order, and the two
 # programs the fleet runs (`kache`, the client, and `kache-engine`) compiled as static x86_64 Linux executables (musl,
 # linked by the toolchain's own rust-lld), named <program>-v<version>-x86_64-unknown-linux-musl. The version and the
 # output directory come from the release run; promotion adds SHA256SUMS. Upstream's own test suite is its release gate
 # and the patches carry their tests; the fleet's consumer checks the binary it deploys.
 set -euo pipefail
-: "${CCID_RELEASE_DIR:?run by ccid release build}"
-: "${CCID_RELEASE_VERSION:?run by ccid release build}"
+: "${CIDR_RELEASE_DIR:?run by cidr release build}"
+: "${CIDR_RELEASE_VERSION:?run by cidr release build}"
 target=x86_64-unknown-linux-musl
 root=$(git rev-parse --show-toplevel)
 
@@ -17,7 +17,7 @@ repository=$(pin upstream.toml repository)
 commit=$(pin upstream.toml commit)
 package_version=$(pin pyproject.toml version)
 [ -n "$repository" ] && [ -n "$commit" ] && [ -n "$package_version" ] || { echo "kache/upstream.toml or kache/pyproject.toml is incomplete" >&2; exit 1; }
-[ "$package_version" = "$CCID_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CCID_RELEASE_VERSION" >&2; exit 1; }
+[ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -66,7 +66,7 @@ export CFLAGS_x86_64_unknown_linux_musl="-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -
 cargo build --locked --release --target "$target" --bin kache --bin kache-engine
 
 for bin in kache kache-engine; do
-  out="$CCID_RELEASE_DIR/$bin-v${CCID_RELEASE_VERSION}-$target"
+  out="$CIDR_RELEASE_DIR/$bin-v${CIDR_RELEASE_VERSION}-$target"
   install -m 0755 "$CARGO_TARGET_DIR/$target/release/$bin" "$out"
   # Each release file must be a static binary that runs anywhere, and the client must answer with the released version.
   file -b "$out" | grep -q 'static' || { echo "$bin is not statically linked: $(file -b "$out")" >&2; exit 1; }
@@ -74,9 +74,9 @@ for bin in kache kache-engine; do
 done
 # The client finds the engine beside itself under the plain name: run it from a staged copy of the pair.
 mkdir -p "$work/stage/bin"
-install -m 0755 "$CCID_RELEASE_DIR/kache-v${CCID_RELEASE_VERSION}-$target" "$work/stage/bin/kache"
-install -m 0755 "$CCID_RELEASE_DIR/kache-engine-v${CCID_RELEASE_VERSION}-$target" "$work/stage/bin/kache-engine"
-[ "$(env -i "$work/stage/bin/kache" --version)" = "kache $CCID_RELEASE_VERSION" ] || { echo "kache --version does not name $CCID_RELEASE_VERSION" >&2; exit 1; }
+install -m 0755 "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache"
+install -m 0755 "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache-engine"
+[ "$(env -i "$work/stage/bin/kache" --version)" = "kache $CIDR_RELEASE_VERSION" ] || { echo "kache --version does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
 # (0001 .. 0007 in file name order; the fleet's own check of the deployed binary looks for the first three).
 markers=(
@@ -88,8 +88,8 @@ markers=(
   "anonymous here and on the daemon"
   "upload skipped in-process:"
 )
-engine="$CCID_RELEASE_DIR/kache-engine-v${CCID_RELEASE_VERSION}-$target"
-client="$CCID_RELEASE_DIR/kache-v${CCID_RELEASE_VERSION}-$target"
+engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
+client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"
 for marker in "${markers[@]}"; do
   grep -a -q -F -e "$marker" "$engine" "$client" || { echo "no release file carries the patch marker: $marker" >&2; exit 1; }
 done
