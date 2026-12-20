@@ -38,4 +38,13 @@ kind = "commands"
 commands = [["bash", ".ci/release-build-celler.sh"]]
 cache = false
 
+# This repository's own crate (the cache edge: edge, play, sweep) as a released product beside the third-party ones
+# above: compiled from the checked-out source when a release is dispatched, tagged ccch-v<version> (the crate version
+# in Cargo.toml, never bumped for the release table).
+# The release is one static Linux program (x86_64, musl: ccch) plus SHA256SUMS.
+[checks.ccch-release-build]
+kind = "commands"
+commands = [["bash", ".ci/release-build-ccch.sh"]]
+cache = false
+
 [publish]
