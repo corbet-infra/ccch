@@ -2,7 +2,7 @@
   "schema": 1,
   "generator": "ccid render v1",
   "tool_revision": "",
-  "manifest_sha256": "5001e1f51d019a82c7ea2916a2d7b22a84fcfba0146ff08e6c4271f6c0bad217",
+  "manifest_sha256": "e5c7459f8452c45df0abdf5e54f165c1fc95496e19ad49ee0e1d05b1f37950f7",
   "jobs": {
     "verify": {
       "job": "verify",
@@ -11,6 +11,7 @@
         "rust",
         "sccache-corbet",
         "wasm-pack-seed",
+        "kache-wrappers",
         "portable-paths"
       ],
       "workflow": "ci",

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# kache-toolchain-reset <kache store>... : drop kache's memoized host-toolchain identity probes after a compiler swap.
+#
+# kache memoizes host-toolchain probes in <store>/probes/: rustc --version --verbose, the rustc sysroot, the clippy
+# version, the linker version and whether rustc accepts cwd remapping. The cache key carries that text (kache keys on
+# the full rustc -vV string), so a memo that outlives a compiler swap would label the new compiler's output with the
+# old identity and publish it under the old key.
+#
+# kache invalidates memos by the binary's canonical path, write time and size and by the installed toolchains
+# fingerprint, so a normal rustup update starts a fresh memo. What it cannot catch is a replacement that keeps size
+# and write time (such as cp -a or an image layer). This script removes the tool-identity memos after a toolchain
+# change so the identity is re-probed from the binary. Entries already in the store and content-keyed build-script
+# tree memos stay untouched.
+set -eu
+if [ "$#" -eq 0 ]; then
+  echo "usage: kache-toolchain-reset <kache store>..." >&2
+  exit 2
+fi
+for store in "$@"; do
+  [ -d "$store/probes" ] || continue
+  # Only the tool-identity memos. Build-script tree memos (tree-*, tree-digests, oversized-trees) are content-keyed and stay.
+  rm -f \
+    "$store"/probes/rustc-ver-*.txt \
+    "$store"/probes/rustc-sysroot-*.txt \
+    "$store"/probes/rustc-cwd-*.txt \
+    "$store"/probes/clippy-ver-*.txt \
+    "$store"/probes/linker-ver-*.txt
+done

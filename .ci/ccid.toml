@@ -19,10 +19,15 @@ commands = [["bash", "contrib/sccache/sccache-corbet.test.sh"]]
 kind = "commands"
 commands = [["bash", "contrib/wasm-pack-seed/wasm-pack-seed.test.sh"]]
 
+# The offline test of the kache wrappers (contrib/kache): stub kache binary and temp store directories; needs bash.
+[checks.kache-wrappers]
+kind = "commands"
+commands = [["bash", "contrib/kache/kache-wrappers.test.sh"]]
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["rust", "sccache-corbet", "wasm-pack-seed"]
+checks = ["rust", "sccache-corbet", "wasm-pack-seed", "kache-wrappers"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 

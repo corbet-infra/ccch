@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# kache-corbet ARGS... : the kache compiler-cache wrapper with one job-private runtime directory
+# (sockets, locks, event log, session state: kache asks for one per concurrent job, the store itself is shared).
+# A job that already names KACHE_RUNTIME_DIR keeps it.
+#
+# Per-repository CARGO_* target-directory values are part of a compiler-cache key: dropped for the compiler only (same rationale as contrib/sccache/sccache-corbet).
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+# The native-link key (kache cache_key.rs host_libc/host_crt/host_linker): kache probes the C compiler for the host libc version,
+# the CRT/startup objects and the bytes of the linker rustc runs. Parity comes from the build environment itself, not from this wrapper:
+# this wrapper does not rewrite PATH, so builds that link system libraries keep their own toolchain.
+# Coverage builds (cargo-llvm-cov, grcov) must keep the real source paths: kache's path normalization remaps CARGO_HOME and friends to /kache/... sentinels inside the artifacts, and the coverage
+# tools then cannot find the dependency sources. The setting belongs to the DAEMON (a daemon that a build starts keeps the environment it started with), and one CI job
+# runs several checks against one daemon, so a coverage invocation gets a daemon of its own (runtime directory suffix -cov) started with KACHE_RUSTC_PATH_NORMALIZE=0. Detected from the rustc
+# arguments (-C instrument-coverage, -Cinstrument-coverage, --codegen[=]instrument-coverage, profile-generate) and from what cargo-llvm-cov puts into the environment.
+coverage=0
+case "${RUSTFLAGS:-} ${CARGO_ENCODED_RUSTFLAGS:-}" in *instrument-coverage*|*profile-generate*) coverage=1 ;; esac
+[ -n "${CARGO_LLVM_COV:-}" ] && coverage=1
+for a in "$@"; do
+  case "$a" in *instrument-coverage*|*profile-generate*) coverage=1; break ;; esac
+done
+if [ -z "${KACHE_RUNTIME_DIR:-}" ]; then
+  if [ -n "${GITHUB_RUN_ID:-}" ]; then
+    export KACHE_RUNTIME_DIR="${TMPDIR:-/tmp}/kache-run/${GITHUB_RUN_ID}-${GITHUB_JOB:-j}-${GITHUB_RUN_ATTEMPT:-1}"
+  else
+    # Outside a CI job (an interactive or local shell): one daemon per user, whatever the session's TMPDIR. An environment that lost
+    # XDG_RUNTIME_DIR still names the user's own /run/user/<uid> directory when it exists, is writable and owned by this user, so it
+    # reaches the shared per-user daemon instead of starting a private one; otherwise falls back to /tmp.
+    uid=$(id -u)
+    rt=${XDG_RUNTIME_DIR:-}
+    if [ -z "$rt" ] && [ -d "/run/user/$uid" ] && [ -w "/run/user/$uid" ] && [ -O "/run/user/$uid" ]; then rt=/run/user/$uid; fi
+    export KACHE_RUNTIME_DIR="${rt:-/tmp}/kache-run/user-$uid"
+  fi
+fi
+if [ "$coverage" = 1 ]; then
+  export KACHE_RUSTC_PATH_NORMALIZE=0
+  case "$KACHE_RUNTIME_DIR" in *-cov) ;; *) export KACHE_RUNTIME_DIR="$KACHE_RUNTIME_DIR-cov" ;; esac
+fi
+mkdir -p "$KACHE_RUNTIME_DIR"
+# kache recognises only GitHub Actions and GitLab CI by their variables and then writes to its remote ONLY for a push to a protected branch (GITHUB_REF_PROTECTED). Forgejo Actions sets
+# GITHUB_ACTIONS=true and never that variable, so every job would be read-only. A trusted runner
+# names KACHE_CORBET_WRITE=1 and kache sees an unknown CI system, which writes whenever its credentials allow. Untrusted runners carry a read-only key and KACHE_REMOTE_READONLY=1.
+if [ "${KACHE_CORBET_WRITE:-}" = 1 ]; then unset GITHUB_ACTIONS GITLAB_CI; fi
+# A workstation can name its generated config and credential file for kache alone, so no global AWS or kache variable leaks into other tools.
+[ -z "${KACHE_CONFIG:-}" ] && [ -n "${KACHE_CORBET_CONFIG:-}" ] && export KACHE_CONFIG="$KACHE_CORBET_CONFIG"
+[ -z "${AWS_CONFIG_FILE:-}" ] && [ -n "${KACHE_CORBET_AWS_CONFIG:-}" ] && export AWS_CONFIG_FILE="$KACHE_CORBET_AWS_CONFIG"
+exec "${KACHE_BIN:-kache}" "$@"
