@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+real=${WASM_PACK_REAL:-wasm-pack}
+siphash=${WASM_PACK_SEED_SIPHASH:-$script_dir/siphash13.py}
+gh_base=${WASM_PACK_SEED_GH_BASE:-}
+gh_base=${gh_base%/}
+
+# seed_one <cache-dir> <url> <tar-member-pattern>...: fetch from the configured mirror and keep only
+# the members binary-install would keep (the patterns are tar wildcards, not full paths).
+seed_one() {
+  local dest=$1 url=$2 tmp src
+  shift 2
+  if [ -d "$dest" ]; then
+    return 0
+  fi
+  tmp=$(mktemp -d "$cache/.seed.XXXXXX") || return 0
+  if curl -fsSL --retry 3 --retry-delay 2 --max-time 900 -o "$tmp/a.tgz" \
+       "${gh_base}/${url#https://github.com/}"; then
+    mkdir "$tmp/u"
+    tar xzf "$tmp/a.tgz" -C "$tmp/u" --wildcards --no-anchored "$@" 2>/dev/null || true
+    mkdir -p "$dest"
+    for src in "$tmp"/u/*/wasm-bindgen "$tmp"/u/*/wasm-bindgen-test-runner; do
+      if [ -f "$src" ]; then
+        cp -p "$src" "$dest/"
+      fi
+    done
+    src=$(find "$tmp/u" -type f -path '*/bin/wasm-opt' | head -1)
+    if [ -n "$src" ]; then
+      mkdir -p "$dest/bin"
+      cp -p "$src" "$dest/bin/wasm-opt"
+    fi
+    # an empty result is not a seeded cache: let wasm-pack do its own download next time
+    if [ -z "$(find "$dest" -type f -print -quit)" ]; then
+      rmdir "$dest" 2>/dev/null || true
+    fi
+  fi
+  find "$tmp" -mindepth 1 -delete 2>/dev/null || true
+  rmdir "$tmp" 2>/dev/null || true
+}
+
+seed() {
+  local path=$PWD prev="" a dir ver url hash dest bver burl bhash
+
+  if [ -z "$gh_base" ]; then
+    return 0
+  fi
+
+  # wasm-pack resolves the workspace root from --path when given, else the current directory.
+  for a in "$@"; do
+    case $prev in --path) path=$a ;; esac
+    case $a in --path=*) path=${a#--path=} ;; esac
+    prev=$a
+  done
+  dir=$(cd "$path" 2>/dev/null && pwd) || return 0
+  while [ "$dir" != / ] && [ ! -f "$dir/Cargo.lock" ]; do dir=$(dirname "$dir"); done
+  if [ ! -f "$dir/Cargo.lock" ]; then
+    return 0
+  fi
+
+  # The first [[package]] name = "wasm-bindgen" entry, exactly as wasm-pack's Lockfile does.
+  ver=$(awk '
+    /^\[\[package\]\]/ { inblock = 0 }
+    /^name = "wasm-bindgen"$/ { inblock = 1; next }
+    inblock && /^version = / { gsub(/[" ]/, "", $0); sub(/^version=/, "", $0); print; exit }
+  ' "$dir/Cargo.lock")
+  if [ -z "$ver" ]; then
+    return 0
+  fi
+
+  url="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$ver/wasm-bindgen-$ver-x86_64-unknown-linux-musl.tar.gz"
+  hash=$(python3 "$siphash" "$url") || return 0
+  seed_one "$cache/wasm-bindgen-$hash" "$url" wasm-bindgen wasm-bindgen-test-runner
+
+  # wasm-opt: the binaryen release is compiled into wasm-pack; read it from the binary itself so a
+  # wasm-pack bump cannot make this seed name the wrong release.
+  bver=$(grep -ao 'binaryen/releases/download/version_[0-9][0-9]*/' "$real" 2>/dev/null | head -1 | sed 's|.*version_||; s|/$||')
+  if [ -z "$bver" ]; then
+    return 0
+  fi
+  burl="https://github.com/WebAssembly/binaryen/releases/download/version_$bver/binaryen-version_$bver-x86_64-linux.tar.gz"
+  bhash=$(python3 "$siphash" "$burl") || return 0
+  seed_one "$cache/wasm-opt-$bhash" "$burl" bin/wasm-opt
+}
+
+cache=${WASM_PACK_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/.wasm-pack}
+mkdir -p "$cache" 2>/dev/null || true
+# one seeder at a time per cache; a held lock never blocks the build (the whole seed is optional)
+(
+  flock -w 120 9 || exit 0
+  seed "$@"
+) 9>"$cache/.seed.lock" >/dev/null 2>&1 || true
+
+exec "$real" "$@"
