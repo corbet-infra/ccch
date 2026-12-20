@@ -19,7 +19,9 @@ Releases are per product, tagged `<product>-v<version>`.
 
 - kache and `kache-engine` compiled from the pinned upstream source with our patches: static x86_64 Linux programs with `SHA256SUMS`.
 
-## ccch 0.1.0 (tag; no binary release yet)
+## ccch 0.1.0
+
+- First binary release: the static x86_64 Linux program `ccch` with `SHA256SUMS` (until then the version was a source tag only).
 
 - The cache edge: `serve`, `play` and `sweep`.
 - `contrib/celler`: the cache sync and mirror jobs.

@@ -20,7 +20,9 @@ package_version=$(pin pyproject.toml version)
 [ -n "$repository" ] && [ -n "$commit" ] && [ -n "$tag" ] && [ -n "$package_version" ] || { echo "kache/upstream.toml or kache/pyproject.toml is incomplete" >&2; exit 1; }
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
 # The release number is upstream's major.minor plus our patch counter (2.2.1 = upstream 2.2.0, the pinned tag, with patches);
-# upstream itself never publishes that third digit, so the marker in --version names the base instead.
+# upstream does publish third digits of its own (v2.0.1, v2.1.1, v2.3.1, v2.5.1), only none for 2.2, so the number alone is
+# not unique once the base moves to a minor that upstream patched; the marker in --version names the base and the patch count
+# (moving the base is the kache-rebase-upstream record's question).
 upstream_base=${tag#v}
 [ "${package_version%.*}" = "${upstream_base%.*}" ] || { echo "the release number $package_version does not extend the pinned upstream tag $tag" >&2; exit 1; }
 patch_count=$(ls "$root"/kache/patches/*.patch | wc -l)
