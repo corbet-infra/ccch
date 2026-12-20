@@ -2,8 +2,10 @@
 # Offline test of contrib/sccache/sccache-corbet: a client with no credential in sight (no AWS_SHARED_CREDENTIALS_FILE,
 # no AWS_ACCESS_KEY_ID, no SCCACHE_CORBET_CRED_CMD) and without an explicit SCCACHE_S3_NO_CREDENTIALS=true never starts a
 # server and runs the compiler directly, even when the cache answers; an already-running server is still used; an explicit
-# SCCACHE_S3_NO_CREDENTIALS=true and a visible credential keep the old start-the-server path. Stubs for sccache and curl, a
-# fake compiler, and a loopback listener for the running-server case; nothing leaves the machine.
+# SCCACHE_S3_NO_CREDENTIALS=true and a visible credential keep the old start-the-server path. A server that is up but never
+# answers (the fault of 2026-12-20: sccache 0.18 panics in its request task for a compiler its mount namespace cannot see and
+# leaves the client waiting for ever) costs one deadline and a clear message, then the compiler runs directly. Stubs for sccache
+# and curl, a fake compiler, and a loopback listener for the running-server case; nothing leaves the machine.
 set -euo pipefail
 wrapper=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sccache-corbet
 t=$(mktemp -d)
@@ -20,20 +22,32 @@ S
 cat > "$t/bin/sccache" <<'S'
 #!/usr/bin/env bash
 printf 'sccache %s\n' "$*" >> "$T/calls"
+# a server that is up and never answers (a request task that panicked)
+[ -e "$T/hang" ] && exec sleep 30
+exit 0
 S
 cat > "$t/bin/fake-cc" <<'S'
 #!/usr/bin/env bash
 printf 'compiler %s\n' "$*" >> "$T/calls"
 S
+cp "$t/bin/fake-cc" "$t/bin/fake-rustc"
 chmod +x "$t/bin/"*
 export PATH="$t/bin:$PATH"
 # distinct ports per case, so no listener, stamp or server of one case leaks into another
-P1=$(( 43400 + $$ % 500 )); P2=$(( P1 + 1 )); P3=$(( P1 + 2 )); P4=$(( P1 + 3 )); P5=$(( P1 + 4 ))
-reset() { : > "$t/calls"; rm -f "$t/curl-up" "$t/run"/sccache-corbet-down-*; }
+P1=$(( 43400 + $$ % 500 )); P2=$(( P1 + 1 )); P3=$(( P1 + 2 )); P4=$(( P1 + 3 )); P5=$(( P1 + 4 )); P6=$(( P1 + 5 ))
+reset() { : > "$t/calls"; rm -f "$t/curl-up" "$t/hang" "$t/run"/sccache-corbet-*; }
 runw() { # PORT [ENV=VAL]... -- ARGS...: the wrapper with every credential variable scrubbed, plus the given ones
   local port=$1; shift
   env -u AWS_SHARED_CREDENTIALS_FILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u SCCACHE_CORBET_CRED_CMD \
       -u SCCACHE_CORBET_PROFILE -u SCCACHE_S3_NO_CREDENTIALS SCCACHE_SERVER_PORT="$port" "$@" bash "$wrapper" fake-cc -c foo.c -o foo.o
+}
+runx() { # PORT [ENV=VAL]... -- COMMAND ARGS...: the wrapper on COMMAND ARGS, credentials scrubbed, stderr into $t/err
+  local port=$1; shift
+  local vars=()
+  while [ "$1" != -- ]; do vars+=("$1"); shift; done
+  shift
+  env -u AWS_SHARED_CREDENTIALS_FILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u SCCACHE_CORBET_CRED_CMD \
+      -u SCCACHE_CORBET_PROFILE -u SCCACHE_S3_NO_CREDENTIALS SCCACHE_SERVER_PORT="$port" "${vars[@]}" bash "$wrapper" "$@" 2> "$t/err"
 }
 check() { # NAME EXPECTED_FILE
   diff -u "$2" "$t/calls" || { echo "FAIL: $1" >&2; exit 1; }
@@ -78,5 +92,61 @@ reset; : > "$t/curl-up"
 start_listener "$P5"
 runw "$P5"
 stop_listener
-printf 'sccache fake-cc -c foo.c -o foo.o\n' > "$t/exp5"
-check "credential-less client still uses a running server" "$t/exp5"
+cat > "$t/exp5" <<E
+sccache fake-cc --version
+sccache fake-cc -c foo.c -o foo.o
+E
+check "credential-less client still uses a running server (after one bounded check of the compiler)" "$t/exp5"
+
+# 6. a running server that answers: a version query goes through it and its exit status is the wrapper's; a compile asks the compiler once, then not again for five minutes
+reset
+start_listener "$P6"
+runx "$P6" -- fake-rustc -vV
+printf 'sccache fake-rustc -vV\n' > "$t/exp6a"
+check "a version query goes through a server that answers" "$t/exp6a"
+reset
+runx "$P6" -- fake-rustc --crate-name demo src/lib.rs
+runx "$P6" -- fake-rustc --crate-name demo src/lib.rs
+cat > "$t/exp6b" <<E
+sccache fake-rustc -vV
+sccache fake-rustc --crate-name demo src/lib.rs
+sccache fake-rustc --crate-name demo src/lib.rs
+E
+check "a compile asks the compiler once, not on every call" "$t/exp6b"
+
+# 7. a running server that never answers (the fault): a version query returns within the deadline, says why on stderr, and the compiler answers it directly;
+#    the next calls for that compiler do not wait at all, a compile among them
+reset; : > "$t/hang"
+SECONDS=0
+runx "$P6" SCCACHE_CORBET_PROBE_TIMEOUT=1 -- fake-rustc -vV
+[ "$SECONDS" -lt 10 ] || { echo "FAIL: the probe took $SECONDS s against a silent server" >&2; exit 1; }
+grep -q "gave no answer for .*fake-rustc within 1 s" "$t/err" || { echo "FAIL: no clear message on stderr:" >&2; cat "$t/err" >&2; exit 1; }
+grep -q -- "--stop-server" "$t/err" || { echo "FAIL: the message does not name the way out" >&2; exit 1; }
+cat > "$t/exp7a" <<E
+sccache fake-rustc -vV
+compiler -vV
+E
+check "a version query to a silent server returns within the deadline and the compiler answers it" "$t/exp7a"
+: > "$t/calls"
+SECONDS=0
+runx "$P6" SCCACHE_CORBET_PROBE_TIMEOUT=1 -- fake-rustc -vV
+runx "$P6" SCCACHE_CORBET_PROBE_TIMEOUT=1 -- fake-rustc --crate-name demo src/lib.rs
+[ "$SECONDS" -lt 2 ] || { echo "FAIL: a call waited again after the server was found silent ($SECONDS s)" >&2; exit 1; }
+cat > "$t/exp7b" <<E
+compiler -vV
+compiler --crate-name demo src/lib.rs
+E
+check "a compiler found blind is not asked again for a minute" "$t/exp7b"
+
+# 8. a silent server and a compile with no earlier probe (the stamp gone): one deadline on the check, then the compiler runs directly
+reset; : > "$t/hang"
+SECONDS=0
+runx "$P6" SCCACHE_CORBET_PROBE_TIMEOUT=1 -- fake-rustc --crate-name demo src/lib.rs
+[ "$SECONDS" -lt 10 ] || { echo "FAIL: a compile waited $SECONDS s on a silent server" >&2; exit 1; }
+cat > "$t/exp8" <<E
+sccache fake-rustc -vV
+compiler --crate-name demo src/lib.rs
+E
+check "a compile on a silent server runs directly after one bounded check" "$t/exp8"
+grep -q "gave no answer" "$t/err" || { echo "FAIL: no message for the compile" >&2; exit 1; }
+stop_listener

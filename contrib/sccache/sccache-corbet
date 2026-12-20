@@ -3,7 +3,7 @@
 #
 # Why a wrapper: sccache 0.18 fails every compile when its storage check fails at server start ("Server startup failed: cache storage failed to read",
 # tested 2026-11-04). A cache outage, a laptop off the network or a closed front must cost speed, never a build. So:
-#   - the sccache server of this class is already running  -> exec sccache (the hot path: one TCP connect, no probe);
+#   - the sccache server of this class is already running  -> through sccache (the hot path: one TCP connect and a bounded check, see below);
 #   - else no credential in sight and no explicit SCCACHE_S3_NO_CREDENTIALS=true -> run the compiler directly and start nothing
 #     (an anonymous read-only server would outlive the job and starve credentialed jobs of writes);
 #   - else the cache answers one HEAD within 3 s            -> exec sccache (starts the server);
@@ -15,7 +15,17 @@
 # the job that starts it and starve every credentialed job after it of writes. An already-running server (below) is still used. A machine whose key is not a
 # file at boot (the workstations: sops) names a command in SCCACHE_CORBET_CRED_CMD that prints the
 # path of the credentials file (creating it when missing); it runs once, when the server starts, and the path goes only into the server's environment. If it
-# fails the cache is used read-only. Everything here is read-only apart from the stamp file and that command.
+# fails the cache is used read-only. Everything here is read-only apart from the stamp files and that command.
+#
+# A server that is up is not a server that answers. sccache 0.18 runs one task per request; when the compiler's path does not exist in the SERVER's
+# mount namespace (a server started in a sandbox or an old session cannot see a toolchain another session installed), the task panics
+# (server.rs:1250, `expect("Must contain sane data...")`), the connection stays open and the client waits for ever for a reply that never comes
+# (reproduced 2026-12-20: `sccache <path> -vV` slept until killed, the server idle, its queues empty). Cargo asks `rustc -vV` of every build while
+# it holds ~/.cargo/.package-cache, so one such probe stalled every cargo of the host for up to 51 minutes. So, on the hot path:
+#   - a version query (`rustc -vV`, `cc --version`: nothing to cache) gets a deadline, SCCACHE_CORBET_PROBE_TIMEOUT seconds (default 30);
+#   - any other call first asks the same of the compiler once per five minutes (`<compiler> -vV`, `--version` for a C compiler) under the same deadline;
+#   - no answer in time: one message on stderr that names the port, the compiler and the way out, the compiler runs directly (a build is never failed by
+#     the cache), and the pair is remembered as blind for one minute so no further call of it waits.
 set -u
 # sccache hashes every CARGO_* variable the compiler is started with, so a CARGO_TARGET_DIR that differs per repository or slot makes every cross-repository lookup miss (measured
 # 2026-11-06: 0 hits with the variable, a hit without). Cargo already knows its target; rustc does not read the variable. Dropped for the compiler only, so job scripts that read it keep it.
@@ -28,7 +38,39 @@ case "${1##*/}" in *rustc*) ;; *) unset CARGO_INCREMENTAL ;; esac
 # file of `export` lines in SCCACHE_CORBET_PROFILE; it is read here, inside this wrapper only, so nothing else inherits it.
 if [ -n "${SCCACHE_CORBET_PROFILE:-}" ] && [ -r "$SCCACHE_CORBET_PROFILE" ]; then set -a; . "$SCCACHE_CORBET_PROFILE"; set +a; fi
 port=${SCCACHE_SERVER_PORT:-4226}
-if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then exec sccache "$@"; fi
+# via_sccache COMPILER ARGS...: sccache, with the deadlines above. Never returns.
+via_sccache() {
+  local deadline=${SCCACHE_CORBET_PROBE_TIMEOUT:-30} dir=${XDG_RUNTIME_DIR:-/tmp} compiler key blind seen flag rc a
+  case "$deadline" in ''|*[!0-9]*|0) deadline=30 ;; esac
+  compiler=$(command -v -- "$1" 2>/dev/null || printf '%s' "$1")
+  key=$(printf '%s %s' "$port" "$compiler" | cksum | cut -d' ' -f1)
+  blind="$dir/sccache-corbet-blind-$key"
+  seen="$dir/sccache-corbet-seen-$key"
+  if [ -e "$blind" ] && [ -z "$(find "$blind" -mmin +1 2>/dev/null)" ]; then exec "$@"; fi
+  local query=1
+  [ "$#" -gt 1 ] || query=0
+  for a in "${@:2}"; do
+    case "$a" in -vV|-V|--version|-dumpversion|-dumpfullversion|-dumpmachine|-print-search-dirs|--print-search-dirs) ;; *) query=0 ;; esac
+  done
+  if [ "$query" = 1 ]; then
+    timeout -k 2 "$deadline" sccache "$@"; rc=$?
+  else
+    if [ -e "$seen" ] && [ -z "$(find "$seen" -mmin +5 2>/dev/null)" ]; then exec sccache "$@"; fi
+    case "${1##*/}" in *rustc*) flag=-vV ;; *) flag=--version ;; esac
+    timeout -k 2 "$deadline" sccache "$1" "$flag" >/dev/null 2>&1; rc=$?
+  fi
+  if [ "$rc" != 124 ] && [ "$rc" != 137 ]; then
+    [ "$query" = 1 ] && exit "$rc"
+    : > "$seen" 2>/dev/null || true
+    exec sccache "$@"
+  fi
+  printf 'sccache-corbet: the sccache server on port %s gave no answer for %s within %s s; running the compiler directly for 60 s. A server that is up but cannot see the compiler (started in another mount namespace) never replies: stop it with `SCCACHE_SERVER_PORT=%s sccache --stop-server` so the next call starts one here.\n' \
+    "$port" "$compiler" "$deadline" "$port" >&2
+  : > "$blind" 2>/dev/null || true
+  rm -f "$seen"
+  exec "$@"
+}
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then via_sccache "$@"; fi
 # No credential in sight and no explicit anonymous mode: never start a server, run the compiler directly. A read-only server started by a
 # credential-less client would outlive this job and starve every credentialed job after it of writes; a server that is already running
 # (above) is still used, so cached checks keep the credentialed runner's server whenever one is up.
