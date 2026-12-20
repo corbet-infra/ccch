@@ -25,3 +25,27 @@ On the hot path the wrapper therefore bounds the call: a version query (`-vV`, `
 gets `SCCACHE_CORBET_PROBE_TIMEOUT` seconds (default 30), and any other call first asks the same of the compiler once per five minutes. With no answer the
 wrapper prints one message on stderr (port, compiler, `sccache --stop-server` as the way out), runs the compiler directly and remembers the pair as blind
 for one minute (`$XDG_RUNTIME_DIR/sccache-corbet-blind-*`). A compile itself has no deadline.
+
+## A sandboxed caller never starts the shared server
+
+The shared server is one process for every caller of its port, and it outlives the job that happens to start it. `csandbox` (bwrap, `CSANDBOX_ACTIVE=1`) shows a
+caller a narrowed mount namespace: `$HOME` is an empty tmpfs plus a few same-path binds, and `~/agents/scratch` holds only the caller's lane and the ccid hold list.
+sccache 0.18 starts a server whenever its client finds the port closed, and the server double-forks to `systemd --user`, so the sandbox does not take it down
+(no pid namespace is unshared). A server started that way sees only the sandbox's paths; the panic described above then hangs every outside caller whose compiler it
+cannot see. Reproduced 2026-12-20 on a spare port with the previous wrapper: the server was left listening after the sandbox ended, parent pid 798, mount namespace
+of the sandbox, `~/agents/scratch` listing only `ccidbump` and `cid`, and an outside `sccache <runner-suite rustc> -vV` slept until killed.
+
+The wrapper therefore starts nothing when `CSANDBOX_ACTIVE=1` (what csandbox sets) or `SCCACHE_CORBET_SANDBOXED=1` (any other sandbox) is in its environment:
+
+- a server answers on the port: it is used as for any caller. A server outside sees every path csandbox binds, because those are same-path binds of host paths;
+- no server answers: the compiler runs directly, uncached, with one line on stderr (once per five minutes per port). A private server on another port is not an
+  option: nothing makes it die with the sandbox. sccache stops only on a shutdown request or after `SCCACHE_IDLE_TIMEOUT` seconds with no request (600 by default,
+  `0` = never), and a timer counts from the last request, not from the end of the sandbox.
+
+`SCCACHE_START_SERVER=1` is not a switch for this: sccache sets it itself, in the environment of the server process it spawns.
+
+Known limits: a sandboxed caller that uses a live server still fails fast (not a hang) when a path it names exists only inside the sandbox (an `--out-dir` in the tmpfs
+`$HOME`, which the server outside cannot write); and a server that dies between the wrapper's connect and sccache's own would be restarted by sccache's client
+inside the sandbox (a window of one connect, no more). The first needs csandbox to bind the path or the build to use a bound one; the second would need csandbox to
+unshare the pid namespace.
+

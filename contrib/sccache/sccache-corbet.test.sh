@@ -4,7 +4,10 @@
 # server and runs the compiler directly, even when the cache answers; an already-running server is still used; an explicit
 # SCCACHE_S3_NO_CREDENTIALS=true and a visible credential keep the old start-the-server path. A server that is up but never
 # answers (the fault of 2026-12-20: sccache 0.18 panics in its request task for a compiler its mount namespace cannot see and
-# leaves the client waiting for ever) costs one deadline and a clear message, then the compiler runs directly. Stubs for sccache
+# leaves the client waiting for ever) costs one deadline and a clear message, then the compiler runs directly. A caller inside a sandbox
+# (CSANDBOX_ACTIVE=1, or SCCACHE_CORBET_SANDBOXED=1) never starts the shared server, whatever credential it holds, because a server started
+# there sees only the sandbox's paths and outlives it (the same fault by another route); it uses a server that answers and otherwise compiles
+# directly with one line on stderr. Stubs for sccache
 # and curl, a fake compiler, and a loopback listener for the running-server case; nothing leaves the machine.
 set -euo pipefail
 wrapper=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sccache-corbet
@@ -34,12 +37,12 @@ cp "$t/bin/fake-cc" "$t/bin/fake-rustc"
 chmod +x "$t/bin/"*
 export PATH="$t/bin:$PATH"
 # distinct ports per case, so no listener, stamp or server of one case leaks into another
-P1=$(( 43400 + $$ % 500 )); P2=$(( P1 + 1 )); P3=$(( P1 + 2 )); P4=$(( P1 + 3 )); P5=$(( P1 + 4 )); P6=$(( P1 + 5 ))
+P1=$(( 43400 + $$ % 500 )); P2=$(( P1 + 1 )); P3=$(( P1 + 2 )); P4=$(( P1 + 3 )); P5=$(( P1 + 4 )); P6=$(( P1 + 5 )); P7=$(( P1 + 6 )); P8=$(( P1 + 7 )); P9=$(( P1 + 8 ))
 reset() { : > "$t/calls"; rm -f "$t/curl-up" "$t/hang" "$t/run"/sccache-corbet-*; }
 runw() { # PORT [ENV=VAL]... -- ARGS...: the wrapper with every credential variable scrubbed, plus the given ones
   local port=$1; shift
   env -u AWS_SHARED_CREDENTIALS_FILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u SCCACHE_CORBET_CRED_CMD \
-      -u SCCACHE_CORBET_PROFILE -u SCCACHE_S3_NO_CREDENTIALS SCCACHE_SERVER_PORT="$port" "$@" bash "$wrapper" fake-cc -c foo.c -o foo.o
+      -u SCCACHE_CORBET_PROFILE -u SCCACHE_S3_NO_CREDENTIALS -u CSANDBOX_ACTIVE -u SCCACHE_CORBET_SANDBOXED SCCACHE_SERVER_PORT="$port" "$@" bash "$wrapper" fake-cc -c foo.c -o foo.o
 }
 runx() { # PORT [ENV=VAL]... -- COMMAND ARGS...: the wrapper on COMMAND ARGS, credentials scrubbed, stderr into $t/err
   local port=$1; shift
@@ -47,7 +50,7 @@ runx() { # PORT [ENV=VAL]... -- COMMAND ARGS...: the wrapper on COMMAND ARGS, cr
   while [ "$1" != -- ]; do vars+=("$1"); shift; done
   shift
   env -u AWS_SHARED_CREDENTIALS_FILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u SCCACHE_CORBET_CRED_CMD \
-      -u SCCACHE_CORBET_PROFILE -u SCCACHE_S3_NO_CREDENTIALS SCCACHE_SERVER_PORT="$port" "${vars[@]}" bash "$wrapper" "$@" 2> "$t/err"
+      -u SCCACHE_CORBET_PROFILE -u SCCACHE_S3_NO_CREDENTIALS -u CSANDBOX_ACTIVE -u SCCACHE_CORBET_SANDBOXED SCCACHE_SERVER_PORT="$port" "${vars[@]}" bash "$wrapper" "$@" 2> "$t/err"
 }
 check() { # NAME EXPECTED_FILE
   diff -u "$2" "$t/calls" || { echo "FAIL: $1" >&2; exit 1; }
@@ -150,3 +153,42 @@ E
 check "a compile on a silent server runs directly after one bounded check" "$t/exp8"
 grep -q "gave no answer" "$t/err" || { echo "FAIL: no message for the compile" >&2; exit 1; }
 stop_listener
+
+# 9. a sandboxed caller with no server on the port starts nothing: no cache probe, no --start-server, not even a call of sccache; the compiler runs directly
+#    and the reason is on stderr once, not once per compile. Three routes to the start path in an unsandboxed caller (a credential file, an access key, the
+#    explicit anonymous mode: the incident's route) are each closed.
+for route in "AWS_ACCESS_KEY_ID=AKID AWS_SECRET_ACCESS_KEY=secret" "AWS_SHARED_CREDENTIALS_FILE=$t/creds" "SCCACHE_S3_NO_CREDENTIALS=true"; do
+  reset; : > "$t/curl-up"; : > "$t/creds"
+  # shellcheck disable=SC2086
+  runx "$P7" CSANDBOX_ACTIVE=1 $route -- fake-cc -c foo.c -o foo.o
+  printf 'compiler -c foo.c -o foo.o\n' > "$t/exp9"
+  check "a sandboxed caller with no server starts nothing ($route)" "$t/exp9"
+  grep -q "sandboxed, and no sccache server answers on port $P7" "$t/err" || { echo "FAIL: no message for the sandboxed caller:" >&2; cat "$t/err" >&2; exit 1; }
+  grep -q -- "--start-server" "$t/err" || { echo "FAIL: the message does not name the way out" >&2; exit 1; }
+  : > "$t/calls"
+  runx "$P7" CSANDBOX_ACTIVE=1 $route -- fake-cc -c bar.c -o bar.o
+  [ ! -s "$t/err" ] || { echo "FAIL: the second sandboxed call said it again:" >&2; cat "$t/err" >&2; exit 1; }
+  printf 'compiler -c bar.c -o bar.o\n' > "$t/exp9b"
+  check "a sandboxed caller says it once ($route)" "$t/exp9b"
+done
+# the other name of a sandbox, and a version query of a rustc: nothing starts either
+reset; : > "$t/curl-up"
+runx "$P7" SCCACHE_CORBET_SANDBOXED=1 SCCACHE_S3_NO_CREDENTIALS=true -- fake-rustc -vV
+printf 'compiler -vV\n' > "$t/exp9c"
+check "SCCACHE_CORBET_SANDBOXED=1 is a sandbox too" "$t/exp9c"
+
+# 10. a sandboxed caller with a live server on the port uses it, as an unsandboxed one does (a server outside sees every path csandbox binds), and says nothing
+reset; : > "$t/curl-up"
+start_listener "$P8"
+runx "$P8" CSANDBOX_ACTIVE=1 -- fake-cc -c foo.c -o foo.o
+stop_listener
+check "a sandboxed caller uses a server that answers (after one bounded check of the compiler)" "$t/exp5"
+[ ! -s "$t/err" ] || { echo "FAIL: a sandboxed caller with a live server said something:" >&2; cat "$t/err" >&2; exit 1; }
+
+# 11. outside a sandbox nothing changed: CSANDBOX_ACTIVE unset or not 1, an access key in sight, no server: probe, start, compile through sccache
+for v in "" "CSANDBOX_ACTIVE=0" "SCCACHE_CORBET_SANDBOXED=0"; do
+  reset; : > "$t/curl-up"
+  runx "$P9" ${v:+"$v"} AWS_ACCESS_KEY_ID=AKID AWS_SECRET_ACCESS_KEY=secret -- fake-cc -c foo.c -o foo.o
+  check "an unsandboxed caller still starts the server (${v:-no marker})" "$t/exp2"
+  [ ! -s "$t/err" ] || { echo "FAIL: an unsandboxed caller said something:" >&2; cat "$t/err" >&2; exit 1; }
+done

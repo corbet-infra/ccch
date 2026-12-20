@@ -75,6 +75,21 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then via_sccache "$@"; fi
 # credential-less client would outlive this job and starve every credentialed job after it of writes; a server that is already running
 # (above) is still used, so cached checks keep the credentialed runner's server whenever one is up.
 if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -z "${SCCACHE_CORBET_CRED_CMD:-}" ] && [ "${SCCACHE_S3_NO_CREDENTIALS:-}" != "true" ]; then exec "$@"; fi
+# A caller inside a sandbox never starts the shared server. sccache's server is one process for every caller of the port, and it lives on after the job
+# that started it; one started inside csandbox (bwrap) sees only the paths csandbox binds (a lane, the build caches) and, with bwrap's double fork, outlives
+# the sandbox. Every caller outside whose compiler the narrowed mount namespace hides then waits for ever (2026-12-20, see the section in README.md).
+# Running the compiler here uncached is the safe floor (a sandboxed build is never failed by the cache); a private server on another port cannot be shown to
+# die with the sandbox (csandbox does not unshare the pid namespace, and sccache stops only by SCCACHE_IDLE_TIMEOUT, 600 s by default, or by a request).
+# A server that already answers is still used above: a server outside the sandbox sees every path csandbox binds, because those are same-path binds.
+# CSANDBOX_ACTIVE=1 is what csandbox sets; SCCACHE_CORBET_SANDBOXED=1 names any other sandbox. One stderr line per five minutes, not one per compile.
+if [ "${CSANDBOX_ACTIVE:-}" = 1 ] || [ "${SCCACHE_CORBET_SANDBOXED:-}" = 1 ]; then
+  said="${XDG_RUNTIME_DIR:-/tmp}/sccache-corbet-sandbox-$port"
+  if [ ! -e "$said" ] || [ -n "$(find "$said" -mmin +5 2>/dev/null)" ]; then
+    printf 'sccache-corbet: sandboxed, and no sccache server answers on port %s: compiling uncached. A server started inside a sandbox would see only the sandbox'"'"'s paths and outlive it; start the shared one outside (`SCCACHE_SERVER_PORT=%s sccache --start-server`) and sandboxed builds will use it.\n' "$port" "$port" >&2
+    : > "$said" 2>/dev/null || true
+  fi
+  exec "$@"
+fi
 stamp="${XDG_RUNTIME_DIR:-/tmp}/sccache-corbet-down-$port"
 if [ -e "$stamp" ] && [ -z "$(find "$stamp" -mmin +1 2>/dev/null)" ]; then exec "$@"; fi
 url="${SCCACHE_ENDPOINT:-}/${SCCACHE_BUCKET:-}/.sccache_check"
