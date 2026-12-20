@@ -192,3 +192,45 @@ for v in "" "CSANDBOX_ACTIVE=0" "SCCACHE_CORBET_SANDBOXED=0"; do
   check "an unsandboxed caller still starts the server (${v:-no marker})" "$t/exp2"
   [ ! -s "$t/err" ] || { echo "FAIL: an unsandboxed caller said something:" >&2; cat "$t/err" >&2; exit 1; }
 done
+
+# 12. no coreutils `timeout` on the PATH (the macOS build clones have none): the deadline still holds, because the shell keeps it itself
+reset; : > "$t/hang"
+mkdir -p "$t/nt"
+for tool in bash env sleep find cksum cut mkdir id rm cat; do ln -sf "$(command -v "$tool")" "$t/nt/$tool"; done
+for stub in sccache curl fake-cc fake-rustc; do ln -sf "$t/bin/$stub" "$t/nt/$stub"; done
+PATH="$t/nt" command -v timeout >/dev/null 2>&1 && { echo "FAIL: the reduced PATH still has timeout" >&2; exit 1; }
+start_listener "$P6"
+SECONDS=0
+PATH="$t/nt" runx "$P6" SCCACHE_CORBET_PROBE_TIMEOUT=1 -- fake-rustc -vV
+[ "$SECONDS" -lt 10 ] || { echo "FAIL: without timeout the probe took $SECONDS s against a silent server" >&2; exit 1; }
+grep -q "gave no answer for .*fake-rustc within 1 s" "$t/err" || { echo "FAIL: no clear message without timeout:" >&2; cat "$t/err" >&2; exit 1; }
+check "without timeout on the PATH a version query to a silent server returns within the deadline" "$t/exp7a"
+# and a server that answers still gives the version query its own exit status
+reset
+PATH="$t/nt" runx "$P6" -- fake-rustc -vV
+check "without timeout on the PATH a version query goes through a server that answers" "$t/exp6a"
+
+# 13. no XDG_RUNTIME_DIR: the stamps go to a private ${TMPDIR}/sccache-corbet-<uid> created 0700, never to a predictable shared name;
+#     a directory of that name that others can write is refused, and then no stamp is kept at all
+runt() { # ARGS...: the wrapper without XDG_RUNTIME_DIR, TMPDIR=$t/tmp, a 1 s deadline, port P6, credentials scrubbed, stderr into $t/err
+  env -u AWS_SHARED_CREDENTIALS_FILE -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u SCCACHE_CORBET_CRED_CMD -u SCCACHE_CORBET_PROFILE \
+      -u SCCACHE_S3_NO_CREDENTIALS -u CSANDBOX_ACTIVE -u SCCACHE_CORBET_SANDBOXED -u XDG_RUNTIME_DIR \
+      SCCACHE_SERVER_PORT="$P6" SCCACHE_CORBET_PROBE_TIMEOUT=1 TMPDIR="$t/tmp" bash "$wrapper" "$@" 2> "$t/err"
+}
+reset; : > "$t/hang"
+mkdir -p "$t/tmp"
+priv="$t/tmp/sccache-corbet-$(id -u)"
+start_listener "$P6"
+runt fake-rustc -vV
+[ -d "$priv" ] || { echo "FAIL: no private stamp directory $priv" >&2; exit 1; }
+[ "$(stat -c %a "$priv")" = 700 ] || { echo "FAIL: the stamp directory is $(stat -c %a "$priv"), not 700" >&2; exit 1; }
+ls "$priv" | grep -q '^sccache-corbet-blind-' || { echo "FAIL: no blind stamp in the private directory" >&2; exit 1; }
+echo "ok: without XDG_RUNTIME_DIR the stamps live in a private 0700 directory"
+rm -rf "$priv"; mkdir -p "$priv"; chmod 0777 "$priv"
+: > "$t/calls"
+runt fake-rustc -vV
+[ -z "$(ls -A "$priv")" ] || { echo "FAIL: a stamp was written into a directory others can write" >&2; exit 1; }
+: > "$t/calls"
+runt fake-rustc -vV
+check "a stamp directory others can write is refused (each call pays its own bounded check)" "$t/exp7a"
+stop_listener

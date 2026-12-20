@@ -9,7 +9,7 @@ writes). The settings come from the environment (`SCCACHE_*`, or the profile fil
 
 | File | Use |
 |---|---|
-| `sccache-corbet` | the wrapper (bash); the deployment packages it with `sccache`, `curl`, `coreutils` and `findutils` on the PATH |
+| `sccache-corbet` | the wrapper (bash); the deployment packages it with `sccache`, `curl`, `coreutils` and `findutils` on the PATH (no coreutils `timeout` is needed) |
 | `sccache-corbet.test.sh` | the behaviour against stub `sccache` and `curl`, a fake compiler and a loopback listener; needs `python3` |
 
 The file is the wrapper exactly as the deployment ran it before it moved here; a deployment reads it as a file at a pinned revision and wraps it.
@@ -25,6 +25,10 @@ On the hot path the wrapper therefore bounds the call: a version query (`-vV`, `
 gets `SCCACHE_CORBET_PROBE_TIMEOUT` seconds (default 30), and any other call first asks the same of the compiler once per five minutes. With no answer the
 wrapper prints one message on stderr (port, compiler, `sccache --stop-server` as the way out), runs the compiler directly and remembers the pair as blind
 for one minute (`$XDG_RUNTIME_DIR/sccache-corbet-blind-*`). A compile itself has no deadline.
+
+The deadline is kept by the shell itself (a watchdog subshell, SIGUSR1, then TERM and KILL), not by coreutils `timeout`, which the macOS build clones
+do not have. The stamp files live in `$XDG_RUNTIME_DIR`, or without it in a private `${TMPDIR:-/tmp}/sccache-corbet-<uid>` created 0700; a
+directory that is a symlink or not the caller's, or a private one that group or others can write, is refused, and then no stamp is kept at all.
 
 ## A sandboxed caller never starts the shared server
 

@@ -38,36 +38,72 @@ case "${1##*/}" in *rustc*) ;; *) unset CARGO_INCREMENTAL ;; esac
 # file of `export` lines in SCCACHE_CORBET_PROFILE; it is read here, inside this wrapper only, so nothing else inherits it.
 if [ -n "${SCCACHE_CORBET_PROFILE:-}" ] && [ -r "$SCCACHE_CORBET_PROFILE" ]; then set -a; . "$SCCACHE_CORBET_PROFILE"; set +a; fi
 port=${SCCACHE_SERVER_PORT:-4226}
+# The stamp files (blind, seen, down, sandbox) live in a directory only the caller can write: $XDG_RUNTIME_DIR, else a private
+# ${TMPDIR:-/tmp}/sccache-corbet-<uid> created 0700. A directory that is a symlink or is not the caller's is refused, and so is a private
+# directory that group or others can write (it was not made here); the wrapper then keeps no stamps at all (every call pays its own bounded
+# check): a predictable name in a shared /tmp must not let another user plant a stamp or a symlink that `: >` would follow.
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  stamps=$XDG_RUNTIME_DIR
+else
+  stamps=${TMPDIR:-/tmp}/sccache-corbet-$(id -u)
+  (umask 077; mkdir -p "$stamps") 2>/dev/null || true
+  [ -z "$(find "$stamps" -maxdepth 0 \( -perm -020 -o -perm -002 \) 2>/dev/null)" ] || stamps=
+fi
+if [ -n "$stamps" ] && { [ ! -d "$stamps" ] || [ -L "$stamps" ] || [ ! -O "$stamps" ] || [ ! -w "$stamps" ]; }; then stamps=; fi
+# stamp NAME: the path of a stamp, empty without a stamp directory. fresh PATH MINUTES: the stamp exists and is younger. touch_stamp PATH.
+stamp() { [ -n "$stamps" ] && printf '%s/sccache-corbet-%s' "$stamps" "$1"; }
+fresh() { [ -n "$1" ] && [ -e "$1" ] && [ -z "$(find "$1" -mmin +"$2" 2>/dev/null)" ]; }
+touch_stamp() { [ -z "$1" ] || : > "$1" 2>/dev/null || true; }
+# with_deadline SECONDS COMMAND...: COMMAND, killed when it has not finished after SECONDS; its status, or 124 when the deadline ended it.
+# Done by the shell itself, not by coreutils `timeout`, which macOS (the build clones) does not have: a watchdog subshell polls once a second,
+# tells this shell by SIGUSR1, then sends TERM and, two seconds later, KILL. The watchdog's output goes to /dev/null so it never holds the
+# caller's pipe open (cargo reads `rustc -vV` until end of file).
+with_deadline() {
+  local d=$1 pid w rc; shift
+  timed_out=0
+  trap 'timed_out=1' USR1
+  "$@" & pid=$!
+  ( i=0
+    while [ "$i" -lt "$d" ]; do sleep 1; kill -0 "$pid" 2>/dev/null || exit 0; i=$((i + 1)); done
+    kill -USR1 $$ 2>/dev/null; kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  w=$!
+  wait "$pid"; rc=$?
+  [ "$timed_out" = 1 ] && { wait "$pid" 2>/dev/null || true; }
+  kill "$w" 2>/dev/null || true; wait "$w" 2>/dev/null || true
+  # The trap stays: a SIGUSR1 the watchdog sent just as COMMAND ended must not take the default action (terminate). exec resets it anyway.
+  [ "$timed_out" = 1 ] && return 124
+  return "$rc"
+}
 # via_sccache COMPILER ARGS...: sccache, with the deadlines above. Never returns.
 via_sccache() {
-  local deadline=${SCCACHE_CORBET_PROBE_TIMEOUT:-30} dir=${XDG_RUNTIME_DIR:-/tmp} compiler key blind seen flag rc a
+  local deadline=${SCCACHE_CORBET_PROBE_TIMEOUT:-30} compiler key blind seen flag rc a
   case "$deadline" in ''|*[!0-9]*|0) deadline=30 ;; esac
   compiler=$(command -v -- "$1" 2>/dev/null || printf '%s' "$1")
   key=$(printf '%s %s' "$port" "$compiler" | cksum | cut -d' ' -f1)
-  blind="$dir/sccache-corbet-blind-$key"
-  seen="$dir/sccache-corbet-seen-$key"
-  if [ -e "$blind" ] && [ -z "$(find "$blind" -mmin +1 2>/dev/null)" ]; then exec "$@"; fi
+  blind=$(stamp "blind-$key")
+  seen=$(stamp "seen-$key")
+  if fresh "$blind" 1; then exec "$@"; fi
   local query=1
   [ "$#" -gt 1 ] || query=0
   for a in "${@:2}"; do
     case "$a" in -vV|-V|--version|-dumpversion|-dumpfullversion|-dumpmachine|-print-search-dirs|--print-search-dirs) ;; *) query=0 ;; esac
   done
   if [ "$query" = 1 ]; then
-    timeout -k 2 "$deadline" sccache "$@"; rc=$?
+    with_deadline "$deadline" sccache "$@"; rc=$?
   else
-    if [ -e "$seen" ] && [ -z "$(find "$seen" -mmin +5 2>/dev/null)" ]; then exec sccache "$@"; fi
+    if fresh "$seen" 5; then exec sccache "$@"; fi
     case "${1##*/}" in *rustc*) flag=-vV ;; *) flag=--version ;; esac
-    timeout -k 2 "$deadline" sccache "$1" "$flag" >/dev/null 2>&1; rc=$?
+    with_deadline "$deadline" sccache "$1" "$flag" >/dev/null 2>&1; rc=$?
   fi
-  if [ "$rc" != 124 ] && [ "$rc" != 137 ]; then
+  if [ "$rc" != 124 ]; then
     [ "$query" = 1 ] && exit "$rc"
-    : > "$seen" 2>/dev/null || true
+    touch_stamp "$seen"
     exec sccache "$@"
   fi
   printf 'sccache-corbet: the sccache server on port %s gave no answer for %s within %s s; running the compiler directly for 60 s. A server that is up but cannot see the compiler (started in another mount namespace) never replies: stop it with `SCCACHE_SERVER_PORT=%s sccache --stop-server` so the next call starts one here.\n' \
     "$port" "$compiler" "$deadline" "$port" >&2
-  : > "$blind" 2>/dev/null || true
-  rm -f "$seen"
+  touch_stamp "$blind"
+  [ -z "$seen" ] || rm -f "$seen"
   exec "$@"
 }
 if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then via_sccache "$@"; fi
@@ -83,18 +119,18 @@ if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] 
 # A server that already answers is still used above: a server outside the sandbox sees every path csandbox binds, because those are same-path binds.
 # CSANDBOX_ACTIVE=1 is what csandbox sets; SCCACHE_CORBET_SANDBOXED=1 names any other sandbox. One stderr line per five minutes, not one per compile.
 if [ "${CSANDBOX_ACTIVE:-}" = 1 ] || [ "${SCCACHE_CORBET_SANDBOXED:-}" = 1 ]; then
-  said="${XDG_RUNTIME_DIR:-/tmp}/sccache-corbet-sandbox-$port"
-  if [ ! -e "$said" ] || [ -n "$(find "$said" -mmin +5 2>/dev/null)" ]; then
+  said=$(stamp "sandbox-$port")
+  if ! fresh "$said" 5; then
     printf 'sccache-corbet: sandboxed, and no sccache server answers on port %s: compiling uncached. A server started inside a sandbox would see only the sandbox'"'"'s paths and outlive it; start the shared one outside (`SCCACHE_SERVER_PORT=%s sccache --start-server`) and sandboxed builds will use it.\n' "$port" "$port" >&2
-    : > "$said" 2>/dev/null || true
+    touch_stamp "$said"
   fi
   exec "$@"
 fi
-stamp="${XDG_RUNTIME_DIR:-/tmp}/sccache-corbet-down-$port"
-if [ -e "$stamp" ] && [ -z "$(find "$stamp" -mmin +1 2>/dev/null)" ]; then exec "$@"; fi
+down=$(stamp "down-$port")
+if fresh "$down" 1; then exec "$@"; fi
 url="${SCCACHE_ENDPOINT:-}/${SCCACHE_BUCKET:-}/.sccache_check"
 if [ -n "${SCCACHE_ENDPOINT:-}" ] && curl -s -o /dev/null --max-time 3 -I "$url"; then
-  rm -f "$stamp"
+  [ -z "$down" ] || rm -f "$down"
   if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${SCCACHE_CORBET_CRED_CMD:-}" ]; then
     if f=$("$SCCACHE_CORBET_CRED_CMD") && [ -s "$f" ]; then export AWS_SHARED_CREDENTIALS_FILE="$f"; else export SCCACHE_S3_NO_CREDENTIALS=true; fi
   fi
@@ -102,8 +138,8 @@ if [ -n "${SCCACHE_ENDPOINT:-}" ] && curl -s -o /dev/null --max-time 3 -I "$url"
   # the next job's compile then died with "Failed to create temp dir"). Start it here with a stable one; the client keeps its own TMPDIR.
   # The path must stay short: the server start-up notification is a unix socket in this directory (limit about 100 characters).
   stable="${XDG_RUNTIME_DIR:-/var/tmp}/sccache-$port"
-  if (umask 077; mkdir -p "$stable") 2>/dev/null && [ -w "$stable" ]; then TMPDIR="$stable" sccache --start-server >/dev/null 2>&1 || true; fi
+  if (umask 077; mkdir -p "$stable") 2>/dev/null && [ ! -L "$stable" ] && [ -O "$stable" ] && [ -w "$stable" ]; then TMPDIR="$stable" sccache --start-server >/dev/null 2>&1 || true; fi
   exec sccache "$@"
 fi
-: > "$stamp" 2>/dev/null || true
+touch_stamp "$down"
 exec "$@"
