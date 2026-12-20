@@ -1,3 +1,4 @@
 kache/patches/*.patch person the authorship header of each patch, as git writes it: the commit identity every repository uses
 kache/patches/*.patch mail the authorship header of each patch, as git writes it: the commit identity every repository uses
 kache/patches/0001-key-native-link-tools-by-release-identity.patch date rustc version banners in a test fixture of the patch
+contrib/sccache/sccache-corbet date the comments name the day a behaviour of sccache was measured; the file is byte for byte the wrapper the fleet ran before it moved here

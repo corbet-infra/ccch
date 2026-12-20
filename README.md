@@ -386,6 +386,10 @@ and `celler` (the client), and publishes them as `cellerd-v<version>-x86_64-unkn
 
 `contrib/celler/` holds the two shell jobs that keep a Celler cache complete for a signed deployment set (`celler-fleet-sync.sh`) and push the closures some hosts read first to a second Celler (`celler-fleet-mirror.sh`). Each script's header and [contrib/celler/README.md](contrib/celler/README.md) list its environment settings; the test is `bash contrib/celler/celler-fleet.test.sh` (stub `celler`, `nix-store`, `nix` and `curl`). They are kept as they are until each is rewritten into Rust.
 
+## Compile-cache wrapper (`contrib/sccache`)
+
+`contrib/sccache/sccache-corbet` is the wrapper the fleet sets as `RUSTC_WRAPPER`, `CC` and `CXX`: it runs sccache when a server of its class already runs or the cache answers within 3 s, and the compiler directly otherwise, so a cache outage costs speed, never a build. `contrib/sccache/sccache-corbet.test.sh` is its offline test (needs `python3`); see `contrib/sccache/README.md`.
+
 ## Deployment
 
 The `ccch` crate itself (edge, play, sweep) has no binary release yet: version 0.1.0 is a tag of the source, built with `cargo build --release`. The releases `kache-v<version>` and `celler-v<version>` are the published products (see above); `CHANGELOG.md` lists them.

@@ -2,6 +2,10 @@
 
 Releases are per product, tagged `<product>-v<version>`.
 
+## Unreleased
+
+- `contrib/sccache/`: the compile-cache wrapper `sccache-corbet` and its offline test, moved here byte for byte from the deployment's tools directory.
+
 ## celler 0.1.0
 
 - Celler (server `cellerd` and client `celler`), compiled from one pinned upstream commit, unpatched: static x86_64 Linux programs with `SHA256SUMS`.

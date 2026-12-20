@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# sccache-corbet RUSTC|CC ARGS... : the compile-cache wrapper of the fleet (SC1; configs/cache/ci-cache-profile.json).
+#
+# Why a wrapper: sccache 0.18 fails every compile when its storage check fails at server start ("Server startup failed: cache storage failed to read",
+# tested 2026-11-04). A cache outage, a laptop off the network or a closed front must cost speed, never a build. So:
+#   - the sccache server of this class is already running  -> exec sccache (the hot path: one TCP connect, no probe);
+#   - else no credential in sight and no explicit SCCACHE_S3_NO_CREDENTIALS=true -> run the compiler directly and start nothing
+#     (an anonymous read-only server would outlive the job and starve credentialed jobs of writes);
+#   - else the cache answers one HEAD within 3 s            -> exec sccache (starts the server);
+#   - else                                                  -> run the compiler directly, and remember "down" for 60 s so the next compile
+#                                                              of the same build does not pay the probe again.
+# The environment (SCCACHE_*) comes from the profile; credentials from AWS_SHARED_CREDENTIALS_FILE or the AWS_* variables; a reader has none and sets
+# SCCACHE_S3_NO_CREDENTIALS=true. A client with no credential in sight (no AWS_SHARED_CREDENTIALS_FILE, no AWS_ACCESS_KEY_ID, no SCCACHE_CORBET_CRED_CMD)
+# and without an explicit SCCACHE_S3_NO_CREDENTIALS=true never starts a server and runs the compiler directly: an anonymous (read-only) server would outlive
+# the job that starts it and starve every credentialed job after it of writes. An already-running server (below) is still used. A machine whose key is not a
+# file at boot (the workstations: sops) names a command in SCCACHE_CORBET_CRED_CMD that prints the
+# path of the credentials file (creating it when missing); it runs once, when the server starts, and the path goes only into the server's environment. If it
+# fails the cache is used read-only. Everything here is read-only apart from the stamp file and that command.
+set -u
+# sccache hashes every CARGO_* variable the compiler is started with, so a CARGO_TARGET_DIR that differs per repository or slot makes every cross-repository lookup miss (measured
+# 2026-11-06: 0 hits with the variable, a hit without). Cargo already knows its target; rustc does not read the variable. Dropped for the compiler only, so job scripts that read it keep it.
+unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
+# sccache refuses EVERY compile, C and C++ included, while CARGO_INCREMENTAL is set ("incremental compilation is prohibited", sccache 0.19, tested 2026-11-12).
+# The CI classes set it for rustc (kache keys; checks/ci-cache-profile.nix), so a build script's cc/c++ through this wrapper failed (ring on the heavy runner).
+# A C or C++ compiler never reads the variable: drop it for them only; a rustc call keeps it.
+case "${1##*/}" in *rustc*) ;; *) unset CARGO_INCREMENTAL ;; esac
+# A machine that must not carry the cache settings in its whole environment (the workstations: other tooling runs its own sccache server there) names a profile
+# file of `export` lines in SCCACHE_CORBET_PROFILE; it is read here, inside this wrapper only, so nothing else inherits it.
+if [ -n "${SCCACHE_CORBET_PROFILE:-}" ] && [ -r "$SCCACHE_CORBET_PROFILE" ]; then set -a; . "$SCCACHE_CORBET_PROFILE"; set +a; fi
+port=${SCCACHE_SERVER_PORT:-4226}
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then exec sccache "$@"; fi
+# No credential in sight and no explicit anonymous mode: never start a server, run the compiler directly. A read-only server started by a
+# credential-less client would outlive this job and starve every credentialed job after it of writes; a server that is already running
+# (above) is still used, so cached checks keep the credentialed runner's server whenever one is up.
+if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -z "${SCCACHE_CORBET_CRED_CMD:-}" ] && [ "${SCCACHE_S3_NO_CREDENTIALS:-}" != "true" ]; then exec "$@"; fi
+stamp="${XDG_RUNTIME_DIR:-/tmp}/sccache-corbet-down-$port"
+if [ -e "$stamp" ] && [ -z "$(find "$stamp" -mmin +1 2>/dev/null)" ]; then exec "$@"; fi
+url="${SCCACHE_ENDPOINT:-}/${SCCACHE_BUCKET:-}/.sccache_check"
+if [ -n "${SCCACHE_ENDPOINT:-}" ] && curl -s -o /dev/null --max-time 3 -I "$url"; then
+  rm -f "$stamp"
+  if [ -z "${AWS_SHARED_CREDENTIALS_FILE:-}" ] && [ -z "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${SCCACHE_CORBET_CRED_CMD:-}" ]; then
+    if f=$("$SCCACHE_CORBET_CRED_CMD") && [ -s "$f" ]; then export AWS_SHARED_CREDENTIALS_FILE="$f"; else export SCCACHE_S3_NO_CREDENTIALS=true; fi
+  fi
+  # The server outlives the job that happens to start it, so it must not inherit that job's scratch directory (ccid deletes /tmp/ccid-job-* when the job ends;
+  # the next job's compile then died with "Failed to create temp dir"). Start it here with a stable one; the client keeps its own TMPDIR.
+  # The path must stay short: the server start-up notification is a unix socket in this directory (limit about 100 characters).
+  stable="${XDG_RUNTIME_DIR:-/var/tmp}/sccache-$port"
+  if (umask 077; mkdir -p "$stable") 2>/dev/null && [ -w "$stable" ]; then TMPDIR="$stable" sccache --start-server >/dev/null 2>&1 || true; fi
+  exec sccache "$@"
+fi
+: > "$stamp" 2>/dev/null || true
+exec "$@"

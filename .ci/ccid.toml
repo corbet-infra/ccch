@@ -9,10 +9,15 @@ actions = ["fmt", "test", "clippy"]
 [render]
 render_schema = 3
 
+# The offline test of the compile-cache wrapper (contrib/sccache): stub sccache and curl, a fake compiler, a loopback listener; needs bash and python3.
+[checks.sccache-corbet]
+kind = "commands"
+commands = [["bash", "contrib/sccache/sccache-corbet.test.sh"]]
+
 [jobs.verify]
 scheduler = "forgejo"
 runs_on = "linux"
-checks = ["rust"]
+checks = ["rust", "sccache-corbet"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
 
