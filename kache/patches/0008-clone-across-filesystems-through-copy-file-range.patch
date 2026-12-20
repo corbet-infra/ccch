@@ -1,0 +1,1032 @@
+From 3275109c0eb94d8fddc19ca59d0a164a6b8d0282 Mon Sep 17 00:00:00 2001
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 01:40:22 +0100
+Subject: [PATCH] fs: clone across filesystems through copy_file_range when
+ FICLONE gives EXDEV
+
+The kernel refuses FICLONE between two superblocks, and every ZFS dataset
+is its own superblock. A store and a build target on two datasets of one
+pool therefore fell back to a full copy on every store and restore, although
+the pool can share the blocks. copy_file_range may cross superblocks, and
+OpenZFS implements it as a block clone.
+
+On Linux, try_reflink now tries copy_file_range over the whole file (looping
+over short copies and EINTR) when FICLONE fails with EXDEV, and only then.
+Any other outcome ends as before: the destination this call created is
+removed and the original EXDEV error is returned, so the caller keeps its
+hardlink or copy fallback. An existing name is still never replaced and no
+hardlink is created. try_clone_extents_into is unchanged.
+
+Accounting: callers count a successful reflink as zero-copy, and
+copy_file_range silently copies where the filesystem cannot clone, so Ok is
+returned only where sharing is expected.
+ - A source modified less than 10 s ago is not attempted. OpenZFS makes a
+   clone of unsynced blocks wait for the transaction group (seconds) or
+   copies instead; such a file takes the caller's ordinary copy, which is
+   what freshly written build outputs need. An unreadable or future mtime
+   counts as fresh.
+ - The pair must be expected to clone: both files on ZFS (fstatfs, asked on
+   every call), in one pool (from /proc/self/mountinfo, remembered per
+   dataset by st_dev and f_fsid), with zfs_bclone_enabled=1 (read on every
+   call). Other pairs, and empty files, are never copied by this path, so
+   they cost nothing over today.
+ - After copying, the destination and the source must still have the length
+   measured at the start, and FIEMAP is asked where the filesystem answers:
+   a complete map without shared extents contradicts, the copy is discarded
+   and the original error returned, so the caller counts a copy. ZFS has no
+   FIEMAP (EOPNOTSUPP), so there the first checks are what is relied on:
+   on ZFS this is an inference per pair, not a proof per file. A pool
+   without the block_cloning feature, encryption roots that differ, dedup,
+   or a recordsize mismatch can still make ZFS copy and be counted.
+
+Tests: injected-EXDEV unit tests that run on any filesystem (the clone
+succeeds with equal bytes; no cloning pair keeps the original error and
+leaves no file; an unshared copy is removed; other errors never reach
+copy_file_range; fresh and future sources never reach it; a detector whose
+answer changes is honoured on every call; empty files; an existing name is
+kept), the copy loop through an injected primitive (short counts, EINTR, EOF,
+error, over-long count, wrong final length, growing source), the pool cache,
+mountinfo parsing, and tests that run on a real pair when
+KACHE_TEST_XDEV_DIRS="<dirA>:<dirB>" names two directories on different
+filesystems (try_reflink, and the restore byte counters through
+link_to_target). Without the variable they do nothing.
+---
+ crates/kache-fs/src/copy.rs                   | 282 +++++++++-
+ crates/kache-fs/src/lib.rs                    |   2 +
+ crates/kache-fs/src/linux.rs                  |   9 +
+ crates/kache-fs/src/xdev.rs                   | 526 ++++++++++++++++++
+ .../tests/cross_filesystem_clone.rs           |  86 +++
+ 5 files changed, 893 insertions(+), 12 deletions(-)
+ create mode 100644 crates/kache-fs/src/xdev.rs
+ create mode 100644 crates/kache-store/tests/cross_filesystem_clone.rs
+
+diff --git a/crates/kache-fs/src/copy.rs b/crates/kache-fs/src/copy.rs
+index 6569b42..514e0db 100644
+--- a/crates/kache-fs/src/copy.rs
++++ b/crates/kache-fs/src/copy.rs
+@@ -76,29 +76,64 @@ fn native_reflink_macos(src: &Path, dst: &Path) -> io::Result<()> {
+ 
+ #[cfg(target_os = "linux")]
+ fn native_reflink_linux(src: &Path, dst: &Path) -> io::Result<()> {
+-    use std::os::unix::io::AsRawFd;
++    reflink_linux_via(src, dst, ficlone, &crate::xdev::System)
++}
+ 
+-    let src_file = fs::File::open(src)?;
+-    let dst_file = fs::OpenOptions::new()
+-        .write(true)
+-        .create_new(true)
+-        .open(dst)?;
++/// FICLONE ioctl on Linux (btrfs, XFS with reflink).
++#[cfg(target_os = "linux")]
++fn ficlone(src: &fs::File, dst: &fs::File) -> io::Result<()> {
++    use std::os::unix::io::AsRawFd;
+ 
+-    // FICLONE ioctl on Linux (btrfs, XFS with reflink)
+     const FICLONE: libc::c_ulong = 0x40049409;
+ 
+     // Cast needed: ioctl `request` is c_ulong on glibc but c_int on musl
+-    let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE as _, src_file.as_raw_fd()) };
++    let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+     if ret == 0 {
+         Ok(())
+     } else {
+-        let error = io::Error::last_os_error();
+-        drop(dst_file);
+-        let _ = fs::remove_file(dst);
+-        Err(error)
++        Err(io::Error::last_os_error())
+     }
+ }
+ 
++/// [`native_reflink_linux`] with the clone request and the cross-filesystem
++/// decisions passed in, so tests can reach the `EXDEV` path on any filesystem.
++///
++/// `FICLONE` refuses two different superblocks with `EXDEV`, and nothing else
++/// is attempted for any other error. For `EXDEV` only, the data is moved with
++/// `copy_file_range` when the pair is known to clone that way (two datasets of
++/// one ZFS pool). A pair that would only copy, or a copy that did not share
++/// blocks, ends like the original failure: no destination, and the original
++/// error, so the caller keeps its own fallback and its own accounting.
++#[cfg(target_os = "linux")]
++fn reflink_linux_via(
++    src: &Path,
++    dst: &Path,
++    clone: impl Fn(&fs::File, &fs::File) -> io::Result<()>,
++    detect: &dyn crate::xdev::Detect,
++) -> io::Result<()> {
++    let src_file = fs::File::open(src)?;
++    let dst_file = fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(dst)?;
++
++    let error = match clone(&src_file, &dst_file) {
++        Ok(()) => return Ok(()),
++        Err(error) => error,
++    };
++    if crate::xdev::is_cross_device(&error)
++        && matches!(
++            crate::xdev::clone_across(&src_file, &dst_file, detect),
++            Ok(true)
++        )
++    {
++        return Ok(());
++    }
++    drop(dst_file);
++    let _ = fs::remove_file(dst);
++    Err(error)
++}
++
+ #[cfg(windows)]
+ fn native_reflink_windows(src: &Path, dst: &Path) -> io::Result<()> {
+     use std::io::{Read, Seek, SeekFrom};
+@@ -368,4 +403,227 @@ mod tests {
+         fs::write(&dst, b"changed").unwrap();
+         assert_eq!(fs::read(&src).unwrap(), original);
+     }
++
++    #[cfg(target_os = "linux")]
++    mod cross_filesystem {
++        use super::*;
++        use crate::xdev::Detect;
++        use std::cell::Cell;
++
++        struct Fixed {
++            eligible: Cell<bool>,
++            shared: bool,
++            asked: Cell<u32>,
++            /// Pretend a minute has passed, so that a new source counts as settled.
++            later: Cell<bool>,
++        }
++
++        impl Fixed {
++            fn new(eligible: bool, shared: bool) -> Self {
++                Self {
++                    eligible: Cell::new(eligible),
++                    shared,
++                    asked: Cell::new(0),
++                    later: Cell::new(true),
++                }
++            }
++        }
++
++        impl Detect for Fixed {
++            fn eligible(&self, _: &fs::File, _: &fs::File) -> bool {
++                self.asked.set(self.asked.get() + 1);
++                self.eligible.get()
++            }
++            fn now(&self) -> std::time::SystemTime {
++                let extra = if self.later.get() {
++                    crate::xdev::SETTLE * 6
++                } else {
++                    std::time::Duration::ZERO
++                };
++                std::time::SystemTime::now() + extra
++            }
++            fn confirm(&self, _: &fs::File, _: &fs::File) -> bool {
++                self.shared
++            }
++        }
++
++        fn exdev(_: &fs::File, _: &fs::File) -> io::Result<()> {
++            Err(io::Error::from_raw_os_error(libc::EXDEV))
++        }
++
++        fn unsupported(_: &fs::File, _: &fs::File) -> io::Result<()> {
++            Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
++        }
++
++        #[test]
++        fn exdev_is_cloned_through_copy_file_range_when_the_pair_clones() {
++            let dir = TempDir::new("xdev-ok");
++            // Longer than one page and not a multiple of any block size.
++            let src = dir.write("source", 3 * 1024 * 1024 + 77);
++            let dst = dir.path().join("clone");
++            let detect = Fixed::new(true, true);
++            reflink_linux_via(&src, &dst, exdev, &detect).unwrap();
++            assert_eq!(fs::read(&dst).unwrap(), fs::read(&src).unwrap());
++            assert_eq!(detect.asked.get(), 1);
++        }
++
++        #[test]
++        fn a_fresh_source_keeps_the_original_error_and_is_never_copied_by_the_kernel() {
++            let dir = TempDir::new("xdev-fresh");
++            let src = dir.write("source", 64 * 1024);
++            let dst = dir.path().join("clone");
++            let detect = Fixed::new(true, true);
++            detect.later.set(false);
++            let error = reflink_linux_via(&src, &dst, exdev, &detect).unwrap_err();
++            assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
++            // The age is checked before the pair is even asked about.
++            assert_eq!(detect.asked.get(), 0);
++            assert!(!dst.exists());
++        }
++
++        #[test]
++        fn the_verdict_is_asked_again_on_every_call() {
++            let dir = TempDir::new("xdev-changing");
++            let src = dir.write("source", 64 * 1024);
++            let detect = Fixed::new(true, true);
++            let first = dir.path().join("first");
++            reflink_linux_via(&src, &first, exdev, &detect).unwrap();
++            // The pair stops cloning (a remount, a module parameter): the next
++            // call must see it and fall back as before.
++            detect.eligible.set(false);
++            let second = dir.path().join("second");
++            let error = reflink_linux_via(&src, &second, exdev, &detect).unwrap_err();
++            assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
++            assert!(!second.exists());
++            detect.eligible.set(true);
++            let third = dir.path().join("third");
++            reflink_linux_via(&src, &third, exdev, &detect).unwrap();
++            assert_eq!(detect.asked.get(), 3);
++        }
++
++        #[test]
++        fn exdev_without_a_cloning_pair_keeps_the_original_error_and_copies_nothing() {
++            let dir = TempDir::new("xdev-no-pair");
++            let src = dir.write("source", 64 * 1024);
++            let dst = dir.path().join("clone");
++            let error = reflink_linux_via(&src, &dst, exdev, &Fixed::new(false, true)).unwrap_err();
++            assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
++            assert!(!dst.exists());
++        }
++
++        #[test]
++        fn a_copy_that_shared_nothing_is_refused_and_removed() {
++            let dir = TempDir::new("xdev-unshared");
++            let src = dir.write("source", 64 * 1024);
++            let dst = dir.path().join("clone");
++            let error = reflink_linux_via(&src, &dst, exdev, &Fixed::new(true, false)).unwrap_err();
++            assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
++            assert!(!dst.exists());
++        }
++
++        #[test]
++        fn only_exdev_leads_to_copy_file_range() {
++            let dir = TempDir::new("xdev-other-errors");
++            let src = dir.write("source", 64 * 1024);
++            let dst = dir.path().join("clone");
++            let detect = Fixed::new(true, true);
++            let error = reflink_linux_via(&src, &dst, unsupported, &detect).unwrap_err();
++            assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP));
++            assert_eq!(detect.asked.get(), 0);
++            assert!(!dst.exists());
++        }
++
++        #[test]
++        fn an_empty_file_is_never_reported_as_cloned() {
++            let dir = TempDir::new("xdev-empty");
++            let src = dir.write("source", 0);
++            let dst = dir.path().join("clone");
++            let detect = Fixed::new(true, true);
++            let error = reflink_linux_via(&src, &dst, exdev, &detect).unwrap_err();
++            assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
++            assert_eq!(detect.asked.get(), 0);
++            assert!(!dst.exists());
++        }
++
++        #[test]
++        fn exdev_never_replaces_an_existing_name() {
++            let dir = TempDir::new("xdev-existing");
++            let src = dir.write("source", 64 * 1024);
++            let dst = dir.path().join("destination");
++            fs::write(&dst, b"keep").unwrap();
++            assert!(reflink_linux_via(&src, &dst, exdev, &Fixed::new(true, true)).is_err());
++            assert_eq!(fs::read(&dst).unwrap(), b"keep");
++        }
++
++        /// Two directories on different filesystems, named by
++        /// `KACHE_TEST_XDEV_DIRS="<dirA>:<dirB>"`. Without it the test has
++        /// nothing to run on and passes without checking anything.
++        #[test]
++        fn clones_between_the_filesystems_named_by_the_environment() {
++            let Ok(spec) = std::env::var("KACHE_TEST_XDEV_DIRS") else {
++                return;
++            };
++            let (a, b) = spec
++                .split_once(':')
++                .expect("KACHE_TEST_XDEV_DIRS is <dirA>:<dirB>");
++            let (a, b) = (Path::new(a), Path::new(b));
++            for (from, to) in [(a, b), (b, a)] {
++                let src = from.join(format!("xdev-source-{}", std::process::id()));
++                let dst = to.join(format!("xdev-clone-{}", std::process::id()));
++                let _ = fs::remove_file(&dst);
++                // Several blocks of data that does not compress.
++                let mut bytes = Vec::with_capacity(4 * 1024 * 1024 + 5);
++                let mut state = 0x9e37_79b9_7f4a_7c15u64;
++                while bytes.len() < 4 * 1024 * 1024 + 5 {
++                    state ^= state << 13;
++                    state ^= state >> 7;
++                    state ^= state << 17;
++                    bytes.extend_from_slice(&state.to_le_bytes());
++                }
++                bytes.truncate(4 * 1024 * 1024 + 5);
++                fs::write(&src, &bytes).unwrap();
++
++                // A source written just now is not cloned across filesystems.
++                let fresh = try_reflink(&src, &dst);
++                if fresh.is_ok() {
++                    // Same filesystem after all; FICLONE did it.
++                    fs::remove_file(&dst).unwrap();
++                } else {
++                    assert!(!dst.exists());
++                }
++                std::thread::sleep(crate::xdev::SETTLE + std::time::Duration::from_secs(1));
++
++                let eligible = {
++                    let (s, d) = (
++                        fs::File::open(&src).unwrap(),
++                        fs::File::create(&dst).unwrap(),
++                    );
++                    let eligible = crate::xdev::System.eligible(&s, &d);
++                    drop(d);
++                    fs::remove_file(&dst).unwrap();
++                    eligible
++                };
++                let result = try_reflink(&src, &dst);
++                eprintln!(
++                    "xdev {} -> {}: eligible={eligible} result={result:?}",
++                    from.display(),
++                    to.display()
++                );
++                if eligible {
++                    result.expect("a pair that clones must count as cloned");
++                    assert_eq!(fs::read(&dst).unwrap(), bytes);
++                } else {
++                    // The pair cannot clone: the call must fail cleanly, as before.
++                    if result.is_ok() {
++                        // Same filesystem after all; FICLONE did it.
++                        assert_eq!(fs::read(&dst).unwrap(), bytes);
++                    } else {
++                        assert!(!dst.exists());
++                    }
++                }
++                let _ = fs::remove_file(&src);
++                let _ = fs::remove_file(&dst);
++            }
++        }
++    }
+ }
+diff --git a/crates/kache-fs/src/lib.rs b/crates/kache-fs/src/lib.rs
+index d7e4267..72dd03e 100644
+--- a/crates/kache-fs/src/lib.rs
++++ b/crates/kache-fs/src/lib.rs
+@@ -49,6 +49,8 @@ mod extents;
+ mod fallback;
+ #[cfg(target_os = "linux")]
+ mod linux;
++#[cfg(target_os = "linux")]
++mod xdev;
+ 
+ /// How a file's blocks are shared with other files.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+diff --git a/crates/kache-fs/src/linux.rs b/crates/kache-fs/src/linux.rs
+index 6b6a48b..92ca5c0 100644
+--- a/crates/kache-fs/src/linux.rs
++++ b/crates/kache-fs/src/linux.rs
+@@ -98,6 +98,15 @@ fn fiemap(file: &File) -> io::Result<Option<Accounting>> {
+     })
+ }
+ 
++/// Does the extent map of `file` contain shared extents?
++///
++/// `None` when the filesystem cannot tell (no FIEMAP, or a map that cannot be
++/// accounted); never a guess.
++pub(crate) fn has_shared_extents(file: &File) -> Option<bool> {
++    let accounting = fiemap(file).ok().flatten()?;
++    Some(accounting.sharing() != crate::Sharing::None)
++}
++
+ pub(crate) fn measure_file(path: &Path) -> io::Result<FileSizing> {
+     LinuxProbe { supported: true }.measure_file(path)
+ }
+diff --git a/crates/kache-fs/src/xdev.rs b/crates/kache-fs/src/xdev.rs
+new file mode 100644
+index 0000000..8219166
+--- /dev/null
++++ b/crates/kache-fs/src/xdev.rs
+@@ -0,0 +1,526 @@
++//! Cloning between two filesystems through `copy_file_range(2)`.
++//!
++//! `FICLONE` refuses to cross a superblock, and every ZFS dataset is its own
++//! superblock, so two datasets of one pool fail with `EXDEV` although the pool
++//! can share the blocks. `copy_file_range` is allowed to cross, and OpenZFS
++//! implements it as a block clone. The same call silently degrades to a byte
++//! copy wherever the filesystem cannot clone, so a successful return says
++//! nothing about sharing. Callers count a successful reflink as zero-copy, which
++//! makes the answer matter: this module only reports success when the blocks
++//! are expected to be shared.
++//!
++//! * A source written moments ago is never attempted ([`SETTLE`]): OpenZFS
++//!   makes a clone of unsynced blocks wait for the transaction group (seconds),
++//!   or copies instead, so such a file takes the caller's ordinary copy.
++//! * Before copying, [`Detect::eligible`] admits only a pair that is expected
++//!   to clone: two ZFS datasets of one pool, with block cloning enabled in the
++//!   module. The answer is recomputed on every call; only the resolution of a
++//!   dataset to its pool is remembered.
++//! * After copying, [`Detect::confirm`] asks FIEMAP. A complete extent map
++//!   without shared extents contradicts and the copy is refused. A filesystem
++//!   that cannot report extents (ZFS answers `EOPNOTSUPP`) is trusted on the
++//!   strength of the first check, so on ZFS this is an inference per pair, not
++//!   a proof per file.
++
++use std::collections::HashMap;
++use std::fs::File;
++use std::io;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::MetadataExt;
++use std::sync::{LazyLock, Mutex};
++use std::time::{Duration, SystemTime};
++
++const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
++const ZFS_BCLONE_ENABLED: &str = "/sys/module/zfs/parameters/zfs_bclone_enabled";
++
++/// A source modified more recently than this is not cloned. It is longer than
++/// the default transaction group timeout (5 s), so a source older than this has
++/// been written out and cloning it does not wait for a sync.
++pub(crate) const SETTLE: Duration = Duration::from_secs(10);
++
++/// Decisions around a cross-filesystem clone, replaceable in tests.
++pub(crate) trait Detect {
++    /// May `copy_file_range` between these two files share blocks at all?
++    fn eligible(&self, src: &File, dst: &File) -> bool;
++    /// After the copy: did the destination really share blocks?
++    fn confirm(&self, src: &File, dst: &File) -> bool;
++    /// The current time, for the age of the source.
++    fn now(&self) -> SystemTime {
++        SystemTime::now()
++    }
++    /// One `copy_file_range` of at most `want` bytes at the current offsets.
++    /// Returns how many bytes moved; 0 means the source ended.
++    fn copy_range(&self, src: &File, dst: &File, want: usize) -> io::Result<usize> {
++        copy_range(src, dst, want)
++    }
++}
++
++/// Is `error` the refusal to clone across filesystems?
++pub(crate) fn is_cross_device(error: &io::Error) -> bool {
++    error.raw_os_error() == Some(libc::EXDEV)
++}
++
++/// Clone `src` into the empty `dst` through `copy_file_range`.
++///
++/// `Ok(true)` means the blocks are shared. `Ok(false)` means nothing was
++/// attempted or the copy turned out not to share: the caller must discard
++/// `dst`. `Err` is a failed copy, `dst` is then unusable too.
++pub(crate) fn clone_across(src: &File, dst: &File, detect: &dyn Detect) -> io::Result<bool> {
++    let before = src.metadata()?;
++    let len = before.len();
++    // An empty file shares nothing, and copying it is free.
++    if len == 0 || !is_settled(&before, detect.now()) || !detect.eligible(src, dst) {
++        return Ok(false);
++    }
++    copy_whole(src, dst, len, detect)?;
++    // The loop copies the length seen at the start. A source that changed size
++    // meanwhile, or a destination of another length, is not a faithful copy.
++    if dst.metadata()?.len() != len || src.metadata()?.len() != len {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "file changed size while it was copied",
++        ));
++    }
++    Ok(detect.confirm(src, dst))
++}
++
++/// Has the source been left alone for [`SETTLE`]? An unreadable or future
++/// modification time counts as fresh.
++fn is_settled(meta: &std::fs::Metadata, now: SystemTime) -> bool {
++    meta.modified()
++        .ok()
++        .and_then(|modified| now.duration_since(modified).ok())
++        .is_some_and(|age| age >= SETTLE)
++}
++
++/// Copy `len` bytes from the current offset of `src` to that of `dst`.
++fn copy_whole(src: &File, dst: &File, len: u64, detect: &dyn Detect) -> io::Result<()> {
++    // One call may move less than asked and never more than this.
++    const MAX_CALL: u64 = 0x7fff_f000;
++    let mut left = len;
++    while left > 0 {
++        let want = left.min(MAX_CALL) as usize;
++        match detect.copy_range(src, dst, want) {
++            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
++            // The kernel never moves more than asked; a stub must not either.
++            Ok(moved) if moved > want => {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    "copy_file_range moved more than asked",
++                ));
++            }
++            Ok(moved) => left -= moved as u64,
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
++            Err(error) => return Err(error),
++        }
++    }
++    Ok(())
++}
++
++/// The real `copy_file_range` call.
++fn copy_range(src: &File, dst: &File, want: usize) -> io::Result<usize> {
++    // SAFETY: both descriptors are open for the duration of the call and
++    // null offsets make the kernel use and advance the file offsets.
++    let moved = unsafe {
++        libc::copy_file_range(
++            src.as_raw_fd(),
++            std::ptr::null_mut(),
++            dst.as_raw_fd(),
++            std::ptr::null_mut(),
++            want,
++            0,
++        )
++    };
++    if moved < 0 {
++        Err(io::Error::last_os_error())
++    } else {
++        Ok(moved as usize)
++    }
++}
++
++/// What production uses: ZFS pools and FIEMAP.
++pub(crate) struct System;
++
++impl Detect for System {
++    fn eligible(&self, src: &File, dst: &File) -> bool {
++        // Everything but the pool lookup is asked again on every call, so a
++        // remount, a reused device number or a flipped module parameter is seen.
++        let (Some(a), Some(b)) = (zfs_identity(src), zfs_identity(dst)) else {
++            return false;
++        };
++        bclone_enabled() && pools_match(&POOLS, a, b, &mountinfo_pool)
++    }
++
++    fn confirm(&self, _src: &File, dst: &File) -> bool {
++        !matches!(crate::linux::has_shared_extents(dst), Some(false))
++    }
++}
++
++/// A mounted ZFS dataset: its device number and its `f_fsid`. The device
++/// number alone is reused after an unmount; the filesystem id is not.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) struct ZfsIdentity {
++    dev: u64,
++    fsid: [i32; 2],
++}
++
++/// Pool of each dataset seen so far. Only a found pool is kept.
++pub(crate) struct PoolCache(Mutex<HashMap<ZfsIdentity, String>>);
++
++impl PoolCache {
++    pub(crate) fn new() -> Self {
++        Self(Mutex::new(HashMap::new()))
++    }
++
++    /// The pool of `id`: remembered, or resolved by `load` (and then kept if found).
++    pub(crate) fn pool(
++        &self,
++        id: ZfsIdentity,
++        load: &dyn Fn(ZfsIdentity) -> Option<String>,
++    ) -> Option<String> {
++        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(pool) = map.get(&id) {
++            return Some(pool.clone());
++        }
++        let pool = load(id)?;
++        map.insert(id, pool.clone());
++        Some(pool)
++    }
++}
++
++static POOLS: LazyLock<PoolCache> = LazyLock::new(PoolCache::new);
++
++/// Do both datasets belong to one pool?
++pub(crate) fn pools_match(
++    cache: &PoolCache,
++    a: ZfsIdentity,
++    b: ZfsIdentity,
++    load: &dyn Fn(ZfsIdentity) -> Option<String>,
++) -> bool {
++    match (cache.pool(a, load), cache.pool(b, load)) {
++        (Some(x), Some(y)) => x == y,
++        _ => false,
++    }
++}
++
++fn mountinfo_pool(id: ZfsIdentity) -> Option<String> {
++    let mounts = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
++    zfs_pool_of(&mounts, split_dev(id.dev))
++}
++
++fn bclone_enabled() -> bool {
++    std::fs::read_to_string(ZFS_BCLONE_ENABLED)
++        .map(|value| value.trim() == "1")
++        .unwrap_or(false)
++}
++
++/// The identity of the ZFS dataset `file` is on, or `None` for any other filesystem.
++fn zfs_identity(file: &File) -> Option<ZfsIdentity> {
++    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
++    // SAFETY: the descriptor is open and the buffer is a statfs-sized slot.
++    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) };
++    if rc != 0 {
++        return None;
++    }
++    // SAFETY: fstatfs succeeded and filled the structure.
++    let stat = unsafe { stat.assume_init() };
++    if (stat.f_type as u64 & 0xffff_ffff) != ZFS_SUPER_MAGIC {
++        return None;
++    }
++    const _: () = assert!(std::mem::size_of::<libc::fsid_t>() == 8);
++    // SAFETY: `fsid_t` is two C ints (size checked above).
++    let fsid: [i32; 2] = unsafe { std::mem::transmute_copy(&stat.f_fsid) };
++    Some(ZfsIdentity {
++        dev: file.metadata().ok()?.dev(),
++        fsid,
++    })
++}
++
++fn split_dev(dev: u64) -> (u32, u32) {
++    (libc::major(dev), libc::minor(dev))
++}
++
++/// The pool a ZFS mount with this `st_dev` belongs to, from `mountinfo` text.
++///
++/// A line reads `id parent major:minor root point options [tags] - fstype
++/// source super-options`. For ZFS the source is `pool/dataset`.
++pub(crate) fn zfs_pool_of(mountinfo: &str, dev: (u32, u32)) -> Option<String> {
++    let wanted = format!("{}:{}", dev.0, dev.1);
++    mountinfo.lines().find_map(|line| {
++        let (head, tail) = line.split_once(" - ")?;
++        if head.split(' ').nth(2)? != wanted {
++            return None;
++        }
++        let mut rest = tail.split(' ');
++        if rest.next()? != "zfs" {
++            return None;
++        }
++        let source = rest.next()?;
++        Some(source.split('/').next()?.to_string())
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const MOUNTINFO: &str = "\
++36 35 0:97 / /caches rw,noatime shared:1 master:2 - zfs tank/apps/cache rw,xattr
++37 36 0:155 / /caches/kache rw - zfs tank/apps/cache/kache rw
++38 36 0:200 / /other rw - zfs other/data rw
++39 36 8:1 / /boot rw - ext4 /dev/sda1 rw
++40 36 0:300 /sub /bind rw - zfs tank rw
++";
++
++    #[test]
++    fn the_pool_comes_from_the_mount_that_owns_the_device() {
++        assert_eq!(zfs_pool_of(MOUNTINFO, (0, 97)).as_deref(), Some("tank"));
++        assert_eq!(zfs_pool_of(MOUNTINFO, (0, 155)).as_deref(), Some("tank"));
++        assert_eq!(zfs_pool_of(MOUNTINFO, (0, 200)).as_deref(), Some("other"));
++        assert_eq!(zfs_pool_of(MOUNTINFO, (0, 300)).as_deref(), Some("tank"));
++    }
++
++    #[test]
++    fn other_filesystems_and_unknown_devices_have_no_pool() {
++        assert_eq!(zfs_pool_of(MOUNTINFO, (8, 1)), None);
++        assert_eq!(zfs_pool_of(MOUNTINFO, (0, 9)), None);
++        assert_eq!(zfs_pool_of("garbage", (0, 97)), None);
++        assert_eq!(zfs_pool_of("", (0, 97)), None);
++    }
++
++    #[test]
++    fn a_pair_on_one_ordinary_filesystem_is_not_eligible() {
++        let dir = crate::testutil::TempDir::new("xdev-eligible");
++        let a = File::open(dir.write("a", 4096)).unwrap();
++        let b = File::open(dir.write("b", 4096)).unwrap();
++        // Whatever this host's temp directory is, it is not two ZFS pools.
++        if zfs_identity(&a).is_none() {
++            assert!(!System.eligible(&a, &b));
++        }
++    }
++
++    fn id(dev: u64, fsid: i32) -> ZfsIdentity {
++        ZfsIdentity {
++            dev,
++            fsid: [fsid, 0],
++        }
++    }
++
++    #[test]
++    fn the_pool_of_a_dataset_is_resolved_once() {
++        let cache = PoolCache::new();
++        let loads = std::cell::Cell::new(0);
++        let load = |_: ZfsIdentity| {
++            loads.set(loads.get() + 1);
++            Some("tank".to_string())
++        };
++        assert!(pools_match(&cache, id(1, 1), id(2, 2), &load));
++        assert!(pools_match(&cache, id(1, 1), id(2, 2), &load));
++        assert_eq!(loads.get(), 2, "one lookup per dataset, not per call");
++    }
++
++    #[test]
++    fn a_reused_device_number_is_looked_up_again() {
++        let cache = PoolCache::new();
++        // Dataset (dev 5, fsid 1) is in "tank"; later dev 5 belongs to another
++        // pool's dataset with another filesystem id.
++        let load = |i: ZfsIdentity| Some(if i.fsid[0] == 1 { "tank" } else { "other" }.to_string());
++        assert!(pools_match(&cache, id(5, 1), id(6, 1), &load));
++        assert!(!pools_match(&cache, id(5, 2), id(6, 1), &load));
++    }
++
++    #[test]
++    fn an_unresolved_dataset_is_not_remembered() {
++        let cache = PoolCache::new();
++        let found = std::cell::Cell::new(false);
++        let load = |_: ZfsIdentity| found.get().then(|| "tank".to_string());
++        assert!(!pools_match(&cache, id(1, 1), id(2, 2), &load));
++        found.set(true);
++        assert!(pools_match(&cache, id(1, 1), id(2, 2), &load));
++    }
++
++    /// A copy primitive that answers from a script instead of the kernel.
++    struct Script {
++        steps: std::cell::RefCell<Vec<io::Result<usize>>>,
++        calls: std::cell::Cell<u32>,
++        /// Make the destination as long as the bytes claimed to have moved.
++        fill: bool,
++        /// Pretend a minute has passed, so that a new source counts as settled.
++        later: bool,
++    }
++
++    impl Script {
++        fn new(mut steps: Vec<io::Result<usize>>, fill: bool, later: bool) -> Self {
++            steps.reverse();
++            Self {
++                steps: std::cell::RefCell::new(steps),
++                calls: std::cell::Cell::new(0),
++                fill,
++                later,
++            }
++        }
++    }
++
++    impl Detect for Script {
++        fn eligible(&self, _: &File, _: &File) -> bool {
++            true
++        }
++        fn confirm(&self, _: &File, _: &File) -> bool {
++            true
++        }
++        fn now(&self) -> SystemTime {
++            SystemTime::now()
++                + if self.later {
++                    SETTLE * 6
++                } else {
++                    Duration::ZERO
++                }
++        }
++        fn copy_range(&self, _: &File, dst: &File, _want: usize) -> io::Result<usize> {
++            self.calls.set(self.calls.get() + 1);
++            let moved = match self.steps.borrow_mut().pop() {
++                Some(Ok(n)) => n,
++                Some(Err(error)) => return Err(error),
++                None => panic!("copy_file_range called more often than scripted"),
++            };
++            if self.fill {
++                dst.set_len(dst.metadata()?.len() + moved as u64)?;
++            }
++            Ok(moved)
++        }
++    }
++
++    fn pair(len: usize) -> (File, File, crate::testutil::TempDir) {
++        let dir = crate::testutil::TempDir::new("xdev-script");
++        let src = File::open(dir.write("src", len)).unwrap();
++        let dst = std::fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .open(dir.path().join("dst"))
++            .unwrap();
++        (src, dst, dir)
++    }
++
++    fn run(len: usize, steps: Vec<io::Result<usize>>, fill: bool) -> io::Result<bool> {
++        let (src, dst, _dir) = pair(len);
++        clone_across(&src, &dst, &Script::new(steps, fill, true))
++    }
++
++    #[test]
++    fn a_short_count_is_followed_until_the_file_is_whole() {
++        assert!(run(1000, vec![Ok(300), Ok(300), Ok(400)], true).unwrap());
++    }
++
++    #[test]
++    fn an_interrupted_call_is_repeated() {
++        let eintr = || Err(io::Error::from_raw_os_error(libc::EINTR));
++        assert!(
++            run(
++                1000,
++                vec![eintr(), Ok(600), eintr(), eintr(), Ok(400)],
++                true
++            )
++            .unwrap()
++        );
++    }
++
++    #[test]
++    fn a_source_that_ends_early_is_an_error() {
++        let error = run(1000, vec![Ok(600), Ok(0)], true).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
++    }
++
++    #[test]
++    fn a_failing_call_is_an_error() {
++        let error = run(
++            1000,
++            vec![Ok(600), Err(io::Error::from_raw_os_error(libc::EIO))],
++            true,
++        )
++        .unwrap_err();
++        assert_eq!(error.raw_os_error(), Some(libc::EIO));
++    }
++
++    #[test]
++    fn more_bytes_than_asked_is_an_error() {
++        let error = run(1000, vec![Ok(1001)], true).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
++    }
++
++    #[test]
++    fn a_destination_of_the_wrong_length_is_never_a_success() {
++        // The script claims the whole file moved but nothing was written.
++        let error = run(1000, vec![Ok(1000)], false).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
++    }
++
++    #[test]
++    fn a_source_that_changes_size_is_never_a_success() {
++        let (src, dst, dir) = pair(1000);
++        struct Grows(std::path::PathBuf);
++        impl Detect for Grows {
++            fn eligible(&self, _: &File, _: &File) -> bool {
++                true
++            }
++            fn confirm(&self, _: &File, _: &File) -> bool {
++                true
++            }
++            fn now(&self) -> SystemTime {
++                SystemTime::now() + SETTLE * 6
++            }
++            fn copy_range(&self, s: &File, d: &File, want: usize) -> io::Result<usize> {
++                let moved = copy_range(s, d, want)?;
++                let mut more = std::fs::OpenOptions::new().append(true).open(&self.0)?;
++                io::Write::write_all(&mut more, b"appended")?;
++                Ok(moved)
++            }
++        }
++        let error = clone_across(&src, &dst, &Grows(dir.path().join("src"))).unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
++    }
++
++    #[test]
++    fn a_fresh_source_never_enters_copy_file_range() {
++        let (src, dst, _dir) = pair(1000);
++        // Just written, the real clock, a detector that says yes to everything.
++        let script = Script::new(vec![], true, false);
++        assert!(!clone_across(&src, &dst, &script).unwrap());
++        assert_eq!(script.calls.get(), 0);
++    }
++
++    #[test]
++    fn a_source_from_the_future_counts_as_fresh() {
++        let (src, dst, dir) = pair(1000);
++        let ahead = SystemTime::now() + Duration::from_secs(3600);
++        std::fs::OpenOptions::new()
++            .write(true)
++            .open(dir.path().join("src"))
++            .unwrap()
++            .set_modified(ahead)
++            .unwrap();
++        let script = Script::new(vec![], true, true);
++        assert!(!clone_across(&src, &dst, &script).unwrap());
++        assert_eq!(script.calls.get(), 0);
++    }
++
++    #[test]
++    fn a_source_older_than_the_settle_time_is_attempted() {
++        let (src, dst, _dir) = pair(1000);
++        let script = Script::new(vec![Ok(1000)], true, true);
++        assert!(clone_across(&src, &dst, &script).unwrap());
++        assert_eq!(script.calls.get(), 1);
++    }
++
++    #[test]
++    fn the_age_of_the_source_is_measured_from_its_modification_time() {
++        let (src, _dst, _dir) = pair(10);
++        let meta = src.metadata().unwrap();
++        let written = meta.modified().unwrap();
++        assert!(!is_settled(
++            &meta,
++            written + SETTLE - Duration::from_secs(1)
++        ));
++        assert!(is_settled(&meta, written + SETTLE));
++        assert!(!is_settled(&meta, written - Duration::from_secs(1)));
++    }
++}
+diff --git a/crates/kache-store/tests/cross_filesystem_clone.rs b/crates/kache-store/tests/cross_filesystem_clone.rs
+new file mode 100644
+index 0000000..a574252
+--- /dev/null
++++ b/crates/kache-store/tests/cross_filesystem_clone.rs
+@@ -0,0 +1,86 @@
++//! Restoring between two filesystems, named by
++//! `KACHE_TEST_XDEV_DIRS="<dirA>:<dirB>"`; without it there is nothing to run
++//! on and the test passes without checking anything.
++//!
++//! The byte counters must agree with what happened: a restore is counted as
++//! reflinked or as copied, never as both and never as neither. Set
++//! `KACHE_TEST_XDEV_EXPECT_CLONE=1` when the pair is known to clone across
++//! filesystems (two datasets of one ZFS pool with block cloning) to require the
++//! reflinked count.
++//!
++//! A source written moments ago is never cloned across filesystems (the
++//! filesystem would make the clone wait for a sync), so each source is left
++//! alone for longer than the settle time before it is restored.
++use kache_store::link::{LinkStrategy, link_to_target};
++use kache_store::opcounts::{thread_copied_bytes, thread_reflinked_bytes};
++use std::{fs, path::Path};
++
++const LEN: usize = 2 * 1024 * 1024 + 11;
++
++fn pseudo_random() -> Vec<u8> {
++    let mut state = 0x9e37_79b9_7f4a_7c15u64;
++    let mut bytes = Vec::with_capacity(LEN + 8);
++    while bytes.len() < LEN {
++        state ^= state << 13;
++        state ^= state >> 7;
++        state ^= state << 17;
++        bytes.extend_from_slice(&state.to_le_bytes());
++    }
++    bytes.truncate(LEN);
++    bytes
++}
++
++#[test]
++fn a_restore_across_filesystems_is_counted_as_what_happened() {
++    let Ok(spec) = std::env::var("KACHE_TEST_XDEV_DIRS") else {
++        return;
++    };
++    let (a, b) = spec
++        .split_once(':')
++        .expect("KACHE_TEST_XDEV_DIRS is <dirA>:<dirB>");
++    let expect_clone = std::env::var("KACHE_TEST_XDEV_EXPECT_CLONE").as_deref() == Ok("1");
++    let bytes = pseudo_random();
++    let tag = std::process::id();
++
++    for (from, to) in [(a, b), (b, a)] {
++        let source = Path::new(from).join(format!("xdev-blob-{tag}"));
++        fs::write(&source, &bytes).unwrap();
++        std::thread::sleep(std::time::Duration::from_secs(11));
++        for strategy in [
++            LinkStrategy::Copy,
++            LinkStrategy::Hardlink,
++            LinkStrategy::WritableCopy,
++        ] {
++            let target = Path::new(to).join(format!("xdev-output-{tag}"));
++            let _ = fs::remove_file(&target);
++
++            let (reflinked, copied) = (thread_reflinked_bytes(), thread_copied_bytes());
++            link_to_target(&source, &target, strategy).unwrap();
++            let (reflinked, copied) = (
++                thread_reflinked_bytes() - reflinked,
++                thread_copied_bytes() - copied,
++            );
++
++            let restored = fs::read(&target).unwrap();
++            let _ = fs::remove_file(&target);
++            assert!(
++                restored == bytes,
++                "{strategy:?} {from} -> {to}: bytes differ"
++            );
++            eprintln!("xdev {strategy:?} {from} -> {to}: reflinked={reflinked} copied={copied}");
++            if expect_clone {
++                assert_eq!((reflinked, copied), (LEN as u64, 0), "{strategy:?}");
++            } else {
++                // A hardlink fallback counts as neither; only a real copy or
++                // clone is accounted here.
++                assert!(
++                    (reflinked, copied) == (LEN as u64, 0)
++                        || (reflinked, copied) == (0, LEN as u64)
++                        || (reflinked, copied) == (0, 0),
++                    "{strategy:?}: {reflinked} reflinked and {copied} copied of {LEN}"
++                );
++            }
++        }
++        let _ = fs::remove_file(&source);
++    }
++}
+-- 
+2.55.0
+
