@@ -4,4 +4,5 @@
 # version differs from it, so moving to a newer upstream release changes both in one commit.
 [project]
 name = "kache"
-version = "2.2.0"
+# Our release number: upstream major.minor (2.2) plus our patch counter, so 2.2.1 = upstream 2.2.0 with 9 patches.
+version = "2.2.1"

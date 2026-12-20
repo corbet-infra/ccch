@@ -15,9 +15,16 @@ root=$(git rev-parse --show-toplevel)
 pin() { sed -n "s/^$2 = \"\\(.*\\)\"\$/\\1/p" "$root/kache/$1" | head -n 1; }
 repository=$(pin upstream.toml repository)
 commit=$(pin upstream.toml commit)
+tag=$(pin upstream.toml tag)
 package_version=$(pin pyproject.toml version)
-[ -n "$repository" ] && [ -n "$commit" ] && [ -n "$package_version" ] || { echo "kache/upstream.toml or kache/pyproject.toml is incomplete" >&2; exit 1; }
+[ -n "$repository" ] && [ -n "$commit" ] && [ -n "$tag" ] && [ -n "$package_version" ] || { echo "kache/upstream.toml or kache/pyproject.toml is incomplete" >&2; exit 1; }
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
+# The release number is upstream's major.minor plus our patch counter (2.2.1 = upstream 2.2.0, the pinned tag, with patches);
+# upstream itself never publishes that third digit, so the marker in --version names the base instead.
+upstream_base=${tag#v}
+[ "${package_version%.*}" = "${upstream_base%.*}" ] || { echo "the release number $package_version does not extend the pinned upstream tag $tag" >&2; exit 1; }
+patch_count=$(ls "$root"/kache/patches/*.patch | wc -l)
+expected_marker="kache $CIDR_RELEASE_VERSION (corbet build, upstream $upstream_base + $patch_count patches)"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -29,7 +36,7 @@ git -C "$src" fetch -q --depth 1 "$repository" "$commit"
 git -C "$src" checkout -q --detach FETCH_HEAD
 [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "the fetched source is not $commit" >&2; exit 1; }
 upstream_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$src/Cargo.toml" | head -n 1)
-[ "$upstream_version" = "$package_version" ] || { echo "upstream's version is $upstream_version, kache/pyproject.toml says $package_version" >&2; exit 1; }
+[ "v$upstream_version" = "$tag" ] || { echo "the pinned source says $upstream_version, kache/upstream.toml pins $tag" >&2; exit 1; }
 
 # Our patches, in order; each one must apply to the tree the previous ones left.
 patches=("$root"/kache/patches/*.patch)
@@ -76,9 +83,10 @@ done
 mkdir -p "$work/stage/bin"
 install -m 0755 "$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache"
 install -m 0755 "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target" "$work/stage/bin/kache-engine"
-[ "$(env -i "$work/stage/bin/kache" --version)" = "kache $CIDR_RELEASE_VERSION" ] || { echo "kache --version does not name $CIDR_RELEASE_VERSION" >&2; exit 1; }
+actual_version=$(env -i "$work/stage/bin/kache" --version | head -n 1)
+[ "$actual_version" = "$expected_marker" ] || { echo "kache --version is '$actual_version', expected '$expected_marker'" >&2; exit 1; }
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
-# (0001 .. 0007 in file name order; the fleet's own check of the deployed binary looks for the first three).
+# (0001 .. 0008 in file name order; the fleet's own check of the deployed binary looks for the first three).
 markers=(
   "rust-lld/rustc"
   "linux-crt-placements-v3"
@@ -87,6 +95,7 @@ markers=(
   "reading unsigned, remote writes will be skipped"
   "anonymous here and on the daemon"
   "upload skipped in-process:"
+  "file changed size while it was copied"
 )
 engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
 client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"

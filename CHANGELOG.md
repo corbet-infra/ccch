@@ -10,6 +10,11 @@ Releases are per product, tagged `<product>-v<version>`.
 
 - Celler (server `cellerd` and client `celler`), compiled from one pinned upstream commit, unpatched: static x86_64 Linux programs with `SHA256SUMS`.
 
+## kache 2.2.1
+
+- Patch 0008: clone across filesystems through `copy_file_range` when `FICLONE` gives `EXDEV` (ZFS datasets of one pool share blocks; see `kache/patches/UPSTREAM-0008.md`). The sharing is inferred per pair, not proven per file.
+- Release number: upstream major.minor plus our patch counter (`2.2.1` = upstream `2.2.0` with 9 patches); `kache --version` prints `kache 2.2.1 (corbet build, upstream 2.2.0 + 9 patches)`.
+
 ## kache 2.2.0
 
 - kache and `kache-engine` compiled from the pinned upstream source with our patches: static x86_64 Linux programs with `SHA256SUMS`.
