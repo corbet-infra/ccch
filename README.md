@@ -338,7 +338,7 @@ package compiles upstream's exact source with them and publishes the result as a
 | `kache/patches/` | The patches, applied in file name order. |
 | `.ci/release-build-kache.sh` | The release build: fetch, apply, compile, check. |
 
-The patches (unchanged from the ones the fleet has run), and whether the current upstream release
+The patches (0001 to 0007 unchanged from the ones the fleet has run; 0010 only sets the release number), and whether the current upstream release
 (v2.5.1) has them:
 
 | Patch | What it changes | In upstream v2.5.1 |
@@ -350,6 +350,7 @@ The patches (unchanged from the ones the fleet has run), and whether the current
 | 0005 | Without credentials the S3 remote reads unsigned and skips every write | No (only a test helper) |
 | 0006 | Skipped anonymous uploads are counted as skipped; `doctor` names the anonymity | No |
 | 0007 | An empty credential chain never spawns a shared daemon; the service refuses it | No |
+| 0009 | A version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper | Not checked (0008 has no row here; see `kache/patches/UPSTREAM-0008.md`) |
 
 ### Releases
 

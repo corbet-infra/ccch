@@ -19,7 +19,7 @@ tag=$(pin upstream.toml tag)
 package_version=$(pin pyproject.toml version)
 [ -n "$repository" ] && [ -n "$commit" ] && [ -n "$tag" ] && [ -n "$package_version" ] || { echo "kache/upstream.toml or kache/pyproject.toml is incomplete" >&2; exit 1; }
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
-# The release number is upstream's major.minor plus our patch counter (2.2.1 = upstream 2.2.0, the pinned tag, with patches);
+# The release number is upstream's major.minor plus our patch counter (2.2.2 = upstream 2.2.0, the pinned tag, with patches);
 # upstream does publish third digits of its own (v2.0.1, v2.1.1, v2.3.1, v2.5.1), only none for 2.2, so the number alone is
 # not unique once the base moves to a minor that upstream patched; the marker in --version names the base and the patch count
 # (moving the base is the kache-rebase-upstream record's question).
@@ -88,7 +88,7 @@ install -m 0755 "$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target
 actual_version=$(env -i "$work/stage/bin/kache" --version | head -n 1)
 [ "$actual_version" = "$expected_marker" ] || { echo "kache --version is '$actual_version', expected '$expected_marker'" >&2; exit 1; }
 # Every patch must be in the programs that key and upload: one string each patch adds, read from the binary itself
-# (0001 .. 0008 in file name order; the fleet's own check of the deployed binary looks for the first three).
+# (0001 .. 0009 in file name order; 0010 only sets the release number; the fleet's own check of the deployed binary looks for the first three).
 markers=(
   "rust-lld/rustc"
   "linux-crt-placements-v3"
@@ -98,6 +98,7 @@ markers=(
   "anonymous here and on the daemon"
   "upload skipped in-process:"
   "file changed size while it was copied"
+  "version query: running the compiler directly"
 )
 engine="$CIDR_RELEASE_DIR/kache-engine-v${CIDR_RELEASE_VERSION}-$target"
 client="$CIDR_RELEASE_DIR/kache-v${CIDR_RELEASE_VERSION}-$target"

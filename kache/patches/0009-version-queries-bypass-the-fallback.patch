@@ -1,0 +1,211 @@
+diff --git a/src/wrapper.rs b/src/wrapper.rs
+index fea221e..57d0892 100644
+--- a/src/wrapper.rs
++++ b/src/wrapper.rs
+@@ -2897,7 +2897,7 @@ fn cc_passthrough_impl(
+     // kache's C/C++ coverage is narrower than its rustc support, so
+     // the fallback is most valuable on this path. Falls through to a
+     // direct compilation if the fallback fails.
+-    if let Some(fb) = config.fallback.as_deref()
++    if let Some(fb) = fallback_for_arguments(config.fallback.as_deref(), &parsed.rest)
+         && !force_direct
+         && !parsed.requires_compiler_output_semantics()
+     {
+@@ -8403,6 +8403,25 @@ fn handle_response_file_error(
+     Ok(None)
+ }
+ 
++/// The fallback wrapper a passthrough may use for `args`.
++///
++/// A version query (`rustc -vV`, `cc --version`) compiles nothing: a compile
++/// cache has nothing to store or replay for it, and Cargo asks it of every
++/// build while it holds its package-cache lock. A fallback that never answers
++/// (an sccache server that cannot see the compiler: sccache 0.18 panics in its
++/// request task, keeps the connection open and says nothing) stalled every
++/// Cargo on the host for as long as the probe lived, 51 minutes in one case.
++/// The compiler answers such a query itself, in milliseconds, so it never
++/// goes through the fallback.
++fn fallback_for_arguments<'a>(fallback: Option<&'a str>, args: &[String]) -> Option<&'a str> {
++    let fallback = fallback?;
++    if crate::compiler::is_version_or_info_query(args) {
++        tracing::debug!("version query: running the compiler directly, not through `{fallback}`");
++        return None;
++    }
++    Some(fallback)
++}
++
+ /// Run a rustc passthrough with an already-decided argument vector.
+ ///
+ /// Explicit preservation may supply an already-isolated argument vector.
+@@ -8413,6 +8432,7 @@ fn passthrough_args(
+     compiler_args: &[String],
+     incremental_preserved: bool,
+ ) -> Result<PassthroughOutput> {
++    let fallback = fallback_for_arguments(fallback, &args.all_args);
+     let compiler_args_changed = compiler_args_changed(args, compiler_args);
+     let stripped_incremental = stripped_incremental_count(args, compiler_args);
+     if incremental_preserved {
+diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
+index 8cbceb2..8c296d0 100644
+--- a/src/wrapper/tests.rs
++++ b/src/wrapper/tests.rs
+@@ -14497,3 +14497,159 @@ fn preparation_records_whether_a_fresh_unit_looked_for_a_donor() {
+         );
+     }
+ }
++
++/// One process-wide lock for the stub executables of the version-query tests.
++///
++/// A stub is written by its writer holding the write side; the code under test
++/// spawns it holding the read side, so a spawn never overlaps a write and the
++/// writable descriptor of a stub never exists while any of these tests forks.
++#[cfg(unix)]
++static VERSION_QUERY_STUBS: std::sync::RwLock<()> = std::sync::RwLock::new(());
++
++#[cfg(unix)]
++fn write_version_query_stub(path: &std::path::Path, body: &str) {
++    let _writer = VERSION_QUERY_STUBS.write().unwrap();
++    kache_fs::testutil::write_executable(path, body);
++}
++
++/// A fallback that never answers, and a compiler that does: the directory a
++/// version-query test runs in. The fallback leaves `fallback-seen` behind when
++/// it is started and then sleeps well past the test's own deadline.
++#[cfg(unix)]
++fn version_query_root() -> (tempfile::TempDir, crate::invocation::InvocationEnv) {
++    let dir = tempfile::tempdir().unwrap();
++    let root = dir.path().to_owned();
++    std::fs::create_dir(root.join("bin")).unwrap();
++    for compiler in ["rustc", "cc"] {
++        write_version_query_stub(
++            &root.join("bin").join(compiler),
++            "#!/bin/sh\nprintf '%s' \"$*\" > compiler-args\nprintf 'answered\\n'\n",
++        );
++    }
++    // The stub's PATH holds only `bin`, so `sleep` is named by its own path.
++    let sleep = crate::compiler::resolve_program_on_path("sleep").expect("sleep on PATH");
++    write_version_query_stub(
++        &root.join("bin/silent-fallback"),
++        &format!(
++            "#!/bin/sh\n: > fallback-seen\nexec {} 20\n",
++            sleep.display()
++        ),
++    );
++    write_version_query_stub(
++        &root.join("bin/passing-fallback"),
++        "#!/bin/sh\n: > fallback-seen\nexec \"$@\"\n",
++    );
++    let env = crate::invocation::InvocationEnv::from_parts(
++        [("PATH", "bin")],
++        Some(root.clone()),
++        None,
++        root,
++    );
++    (dir, env)
++}
++
++/// The fault: `rustc -vV` went to a fallback (sccache) that never answered,
++/// and Cargo waited on it for as long as 51 minutes with its package-cache
++/// lock held. A version query now goes to the compiler and never starts the
++/// fallback: it returns at once, with the compiler's own answer.
++#[cfg(unix)]
++#[test]
++fn a_rustc_version_query_never_waits_for_a_silent_fallback() {
++    let (dir, env) = version_query_root();
++    let rustc = RustcArgs::parse_for(&["rustc".into(), "-vV".into()], &env).unwrap();
++
++    let _spawns = VERSION_QUERY_STUBS.read().unwrap();
++    let started = std::time::Instant::now();
++    let result = passthrough(&rustc, Some("silent-fallback"), false).unwrap();
++
++    assert!(
++        started.elapsed() < std::time::Duration::from_secs(10),
++        "the version query waited for the fallback: {:?}",
++        started.elapsed()
++    );
++    assert_eq!(result.exit_code, 0);
++    assert!(!result.fallback, "a version query used the fallback");
++    assert!(result.fallback_attempt.is_none());
++    assert!(
++        !dir.path().join("fallback-seen").exists(),
++        "the fallback was started for a version query"
++    );
++    assert_eq!(
++        std::fs::read_to_string(dir.path().join("compiler-args")).unwrap(),
++        "-vV"
++    );
++}
++
++/// The same for a C compiler's `--version`, which build scripts ask of `cc`.
++#[cfg(unix)]
++#[test]
++fn a_cc_version_query_never_waits_for_a_silent_fallback() {
++    let (dir, env) = version_query_root();
++    let cc =
++        crate::compiler::cc::CcArgs::parse_for(&["cc".into(), "--version".into()], &env).unwrap();
++    let mut config = test_config(dir.path().join("cache"));
++    config.fallback = Some("silent-fallback".into());
++
++    let _spawns = VERSION_QUERY_STUBS.read().unwrap();
++    let started = std::time::Instant::now();
++    let result = cc_passthrough(&config, &cc).unwrap();
++
++    assert!(
++        started.elapsed() < std::time::Duration::from_secs(10),
++        "the version query waited for the fallback: {:?}",
++        started.elapsed()
++    );
++    assert_eq!(result.exit_code, 0);
++    assert!(!result.fallback, "a version query used the fallback");
++    assert!(!dir.path().join("fallback-seen").exists());
++    assert_eq!(
++        std::fs::read_to_string(dir.path().join("compiler-args")).unwrap(),
++        "--version"
++    );
++}
++
++/// The change is narrow: any other rustc passthrough (here `--print=cfg`,
++/// which is a query but not a version query) still goes to the fallback.
++#[cfg(unix)]
++#[test]
++fn a_rustc_query_that_is_not_a_version_query_still_uses_the_fallback() {
++    let (dir, env) = version_query_root();
++    let rustc = RustcArgs::parse_for(&["rustc".into(), "--print=cfg".into()], &env).unwrap();
++
++    let _spawns = VERSION_QUERY_STUBS.read().unwrap();
++    let result = passthrough(&rustc, Some("passing-fallback"), false).unwrap();
++
++    assert_eq!(result.exit_code, 0);
++    assert!(result.fallback, "the fallback was not used");
++    assert!(dir.path().join("fallback-seen").exists());
++    assert_eq!(
++        std::fs::read_to_string(dir.path().join("compiler-args")).unwrap(),
++        "--print=cfg"
++    );
++}
++
++#[test]
++fn only_a_pure_version_query_drops_the_fallback() {
++    let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
++    assert_eq!(
++        fallback_for_arguments(Some("sccache"), &args(&["-vV"])),
++        None
++    );
++    assert_eq!(
++        fallback_for_arguments(Some("sccache"), &args(&["--version"])),
++        None
++    );
++    assert_eq!(
++        fallback_for_arguments(Some("sccache"), &args(&["-vV", "src/lib.rs"])),
++        Some("sccache")
++    );
++    assert_eq!(
++        fallback_for_arguments(Some("sccache"), &args(&["--crate-name", "x", "-vV"])),
++        Some("sccache")
++    );
++    assert_eq!(
++        fallback_for_arguments(Some("sccache"), &[]),
++        Some("sccache")
++    );
++    assert_eq!(fallback_for_arguments(None, &args(&["-vV"])), None);
++}

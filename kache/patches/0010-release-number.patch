@@ -7,7 +7,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "assert_cmd",
@@ -16,7 +16,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-client"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "heck",
@@ -25,7 +25,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-config"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "blake3",
@@ -34,7 +34,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-core"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "async-trait",
@@ -43,7 +43,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-e2e"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "clap",
@@ -52,7 +52,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-format"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "serde",
   "serde_json",
@@ -61,7 +61,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-fs"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "libc",
   "serde",
@@ -70,7 +70,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-ipc"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "blake3",
@@ -79,12 +79,12 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-proofs"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  
  [[package]]
  name = "kache-protocol"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "jiff",
   "kache-core",
@@ -93,7 +93,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-service"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "async-trait",
@@ -102,7 +102,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-shims"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "kache-fs",
   "libc",
@@ -111,7 +111,7 @@ index ccd8859..11223df 100644
  [[package]]
  name = "kache-store"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  dependencies = [
   "anyhow",
   "blake3",
@@ -124,7 +124,7 @@ index be00248..b6fb153 100644
  default-run = "kache"
  autobins = false
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  description = "Compiler cache for Rust, C/C++ and CUDA, with S3, GCS, shared-filesystem and OCI remotes."
  license = "Apache-2.0"
@@ -136,20 +136,20 @@ index be00248..b6fb153 100644
 -kache-config = { version = "2.2.0", path = "crates/kache-config" }
 -kache-protocol = { version = "2.2.0", path = "crates/kache-protocol" }
 -kache-ipc = { version = "2.2.0", path = "crates/kache-ipc", features = ["async"] }
-+kache-client = { version = "2.2.1", path = "crates/kache-client" }
-+kache-config = { version = "2.2.1", path = "crates/kache-config" }
-+kache-protocol = { version = "2.2.1", path = "crates/kache-protocol" }
-+kache-ipc = { version = "2.2.1", path = "crates/kache-ipc", features = ["async"] }
++kache-client = { version = "2.2.2", path = "crates/kache-client" }
++kache-config = { version = "2.2.2", path = "crates/kache-config" }
++kache-protocol = { version = "2.2.2", path = "crates/kache-protocol" }
++kache-ipc = { version = "2.2.2", path = "crates/kache-ipc", features = ["async"] }
  foldhash = "0.2"
  kunobi-daemon = { version = "0.10.3", features = ["wire-async", "local-async", "launch"] }
 -kache-format = { version = "2.2.0", path = "crates/kache-format" }
 -kache-fs = { version = "2.2.0", path = "crates/kache-fs" }
 -kache-store = { version = "2.2.0", path = "crates/kache-store" }
 -kache-shims = { version = "2.2.0", path = "crates/kache-shims" }
-+kache-format = { version = "2.2.1", path = "crates/kache-format" }
-+kache-fs = { version = "2.2.1", path = "crates/kache-fs" }
-+kache-store = { version = "2.2.1", path = "crates/kache-store" }
-+kache-shims = { version = "2.2.1", path = "crates/kache-shims" }
++kache-format = { version = "2.2.2", path = "crates/kache-format" }
++kache-fs = { version = "2.2.2", path = "crates/kache-fs" }
++kache-store = { version = "2.2.2", path = "crates/kache-store" }
++kache-shims = { version = "2.2.2", path = "crates/kache-shims" }
  blake3 = "1"
  bytes = "1"
  # OpenDAL publishes its modules as separate crates. Depending on only the
@@ -158,7 +158,7 @@ index be00248..b6fb153 100644
  # Direct dep so OpenDAL/reqwest can use ring without reintroducing aws-lc.
  rustls = { version = "0.23", default-features = false, features = ["ring"] }
 -kache-core = { version = "2.2.0", path = "crates/kache-core", default-features = false, features = ["planning"] }
-+kache-core = { version = "2.2.1", path = "crates/kache-core", default-features = false, features = ["planning"] }
++kache-core = { version = "2.2.2", path = "crates/kache-core", default-features = false, features = ["planning"] }
  async-trait = "0.1"
  tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "process", "fs", "io-util", "net", "time", "signal", "sync"] }
  serde = { version = "1", features = ["derive"] }
@@ -170,10 +170,10 @@ index be00248..b6fb153 100644
 -kache-protocol = { version = "2.2.0", path = "crates/kache-protocol", features = ["test-support"] }
 -kache-store = { version = "2.2.0", path = "crates/kache-store", features = ["test-support"] }
 -kache-fs = { version = "2.2.0", path = "crates/kache-fs", features = ["testing"] }
-+kache-config = { version = "2.2.1", path = "crates/kache-config", features = ["test-support"] }
-+kache-protocol = { version = "2.2.1", path = "crates/kache-protocol", features = ["test-support"] }
-+kache-store = { version = "2.2.1", path = "crates/kache-store", features = ["test-support"] }
-+kache-fs = { version = "2.2.1", path = "crates/kache-fs", features = ["testing"] }
++kache-config = { version = "2.2.2", path = "crates/kache-config", features = ["test-support"] }
++kache-protocol = { version = "2.2.2", path = "crates/kache-protocol", features = ["test-support"] }
++kache-store = { version = "2.2.2", path = "crates/kache-store", features = ["test-support"] }
++kache-fs = { version = "2.2.2", path = "crates/kache-fs", features = ["testing"] }
  assert_cmd = "2"
  axum = "0.8"
  predicates = "3"
@@ -185,7 +185,7 @@ index a7c43fa..19b6b07 100644
  [package]
  name = "kache-client"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Synchronous compiler client for the Kache daemon."
@@ -196,15 +196,15 @@ index a7c43fa..19b6b07 100644
 -kache-config = { version = "2.2.0", path = "../kache-config" }
 -kache-ipc = { version = "2.2.0", path = "../kache-ipc" }
 -kache-protocol = { version = "2.2.0", path = "../kache-protocol" }
-+kache-config = { version = "2.2.1", path = "../kache-config" }
-+kache-ipc = { version = "2.2.1", path = "../kache-ipc" }
-+kache-protocol = { version = "2.2.1", path = "../kache-protocol" }
++kache-config = { version = "2.2.2", path = "../kache-config" }
++kache-ipc = { version = "2.2.2", path = "../kache-ipc" }
++kache-protocol = { version = "2.2.2", path = "../kache-protocol" }
  anyhow = "1"
  tracing = "0.1"
  serde_json = "1"
  
 -kache-shims = { version = "2.2.0", path = "../kache-shims" }
-+kache-shims = { version = "2.2.1", path = "../kache-shims" }
++kache-shims = { version = "2.2.2", path = "../kache-shims" }
  
  [target.'cfg(unix)'.dependencies]
  libc = "0.2"
@@ -216,7 +216,7 @@ index 183eb23..c09af4a 100644
  [package]
  name = "kache-config"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Invocation inputs and shared configuration for Kache."
@@ -227,9 +227,9 @@ index 183eb23..c09af4a 100644
 -kache-core = { version = "2.2.0", path = "../kache-core", default-features = false }
 -kache-fs = { version = "2.2.0", path = "../kache-fs" }
 -kache-shims = { version = "2.2.0", path = "../kache-shims" }
-+kache-core = { version = "2.2.1", path = "../kache-core", default-features = false }
-+kache-fs = { version = "2.2.1", path = "../kache-fs" }
-+kache-shims = { version = "2.2.1", path = "../kache-shims" }
++kache-core = { version = "2.2.2", path = "../kache-core", default-features = false }
++kache-fs = { version = "2.2.2", path = "../kache-fs" }
++kache-shims = { version = "2.2.2", path = "../kache-shims" }
  anyhow = "1"
  blake3 = "1"
  bytesize = "2"
@@ -238,7 +238,7 @@ index 183eb23..c09af4a 100644
  
  [dev-dependencies]
 -kache-fs = { version = "2.2.0", path = "../kache-fs", features = ["testing"] }
-+kache-fs = { version = "2.2.1", path = "../kache-fs", features = ["testing"] }
++kache-fs = { version = "2.2.2", path = "../kache-fs", features = ["testing"] }
  tempfile = "3"
  
  [target.'cfg(windows)'.dependencies]
@@ -250,7 +250,7 @@ index ae62a27..cff6c72 100644
  [package]
  name = "kache-core"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  description = "Core planner data structures and algorithms for kache."
  license = "Apache-2.0"
@@ -262,7 +262,7 @@ index 7ab6f52..93184a7 100644
  [package]
  name = "kache-e2e"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  license = "Apache-2.0"
  repository = "https://github.com/kunobi-ninja/kache"
@@ -271,7 +271,7 @@ index 7ab6f52..93184a7 100644
  
  [dev-dependencies]
 -kache-fs = { version = "2.2.0", path = "../kache-fs", features = ["testing"] }
-+kache-fs = { version = "2.2.1", path = "../kache-fs", features = ["testing"] }
++kache-fs = { version = "2.2.2", path = "../kache-fs", features = ["testing"] }
 diff --git a/crates/kache-format/Cargo.toml b/crates/kache-format/Cargo.toml
 index 321b0d0..14c844f 100644
 --- a/crates/kache-format/Cargo.toml
@@ -280,7 +280,7 @@ index 321b0d0..14c844f 100644
  [package]
  name = "kache-format"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Cache-entry metadata and validation for kache."
@@ -292,7 +292,7 @@ index 3d94bdb..395be97 100644
  [package]
  name = "kache-fs"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Filesystem measurements, file identity, native cloning and copying."
@@ -304,7 +304,7 @@ index a4d75d8..bac6748 100644
  [package]
  name = "kache-ipc"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Local sockets, endpoint naming, and peer checks for Kache."
@@ -314,8 +314,8 @@ index a4d75d8..bac6748 100644
  [dependencies]
 -kache-protocol = { version = "2.2.0", path = "../kache-protocol" }
 -kache-fs = { version = "2.2.0", path = "../kache-fs", features = ["staging"] }
-+kache-protocol = { version = "2.2.1", path = "../kache-protocol" }
-+kache-fs = { version = "2.2.1", path = "../kache-fs", features = ["staging"] }
++kache-protocol = { version = "2.2.2", path = "../kache-protocol" }
++kache-fs = { version = "2.2.2", path = "../kache-fs", features = ["staging"] }
  serde = "1"
  serde_json = "1"
  tracing = "0.1"
@@ -327,7 +327,7 @@ index 0b4f0af..f206243 100644
  [package]
  name = "kache-proofs"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  publish = false
  edition = "2024"
  description = "Repository-only formal verification harnesses for kache."
@@ -339,7 +339,7 @@ index 3f8e704..5826cdf 100644
  [package]
  name = "kache-protocol"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Shared data types for Kache's local client and daemon protocol."
@@ -349,8 +349,8 @@ index 3f8e704..5826cdf 100644
  [dependencies]
 -kache-format = { version = "2.2.0", path = "../kache-format" }
 -kache-core = { version = "2.2.0", path = "../kache-core", default-features = false }
-+kache-format = { version = "2.2.1", path = "../kache-format" }
-+kache-core = { version = "2.2.1", path = "../kache-core", default-features = false }
++kache-format = { version = "2.2.2", path = "../kache-format" }
++kache-core = { version = "2.2.2", path = "../kache-core", default-features = false }
  jiff = { version = "0.2.46", default-features = false, features = ["std"] }
  serde = { version = "1", features = ["derive"] }
  
@@ -362,7 +362,7 @@ index c67d982..2dbc108 100644
  [package]
  name = "kache-service"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  description = "Remote service shell for kache planner endpoints"
  license = "Apache-2.0"
@@ -374,7 +374,7 @@ index 11b45a9..297402e 100644
  [package]
  name = "kache-shims"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Upgrade-safe paths to an installed binary, and compiler-name shim farms that point at it."
@@ -383,7 +383,7 @@ index 11b45a9..297402e 100644
  
  [dependencies]
 -kache-fs = { version = "2.2.0", path = "../kache-fs" }
-+kache-fs = { version = "2.2.1", path = "../kache-fs" }
++kache-fs = { version = "2.2.2", path = "../kache-fs" }
  
  [target.'cfg(unix)'.dependencies]
  libc = "0.2"
@@ -395,7 +395,7 @@ index c060eee..c188972 100644
  [package]
  name = "kache-store"
 -version = "2.2.0"
-+version = "2.2.1"
++version = "2.2.2"
  edition = "2024"
  rust-version = "1.95"
  description = "Local content-addressed artifact storage for kache."
@@ -406,9 +406,9 @@ index c060eee..c188972 100644
 -kache-core = { version = "2.2.0", path = "../kache-core", default-features = false }
 -kache-format = { version = "2.2.0", path = "../kache-format" }
 -kache-fs = { version = "2.2.0", path = "../kache-fs", features = ["staging"] }
-+kache-core = { version = "2.2.1", path = "../kache-core", default-features = false }
-+kache-format = { version = "2.2.1", path = "../kache-format" }
-+kache-fs = { version = "2.2.1", path = "../kache-fs", features = ["staging"] }
++kache-core = { version = "2.2.2", path = "../kache-core", default-features = false }
++kache-format = { version = "2.2.2", path = "../kache-format" }
++kache-fs = { version = "2.2.2", path = "../kache-fs", features = ["staging"] }
  anyhow = "1"
  rusqlite = { version = "0.43", features = ["bundled"] }
  serde = { version = "1", features = ["derive"] }
@@ -421,7 +421,7 @@ index 6768b05..ea76d1b 100644
  /// cache without changing how you run them.
  #[derive(Parser)]
 -#[command(name = "kache", version = VERSION, styles = term::clap_styles(), after_help = "Start with `kache init`. Keep using cargo as usual.\nUse `kache stats` for a summary or `kache monitor` for live activity.")]
-+#[command(name = "kache", version = VERSION, long_version = concat!(env!("CARGO_PKG_VERSION"), " (corbet build, upstream 2.2.0 + 9 patches)"), styles = term::clap_styles(), after_help = "Start with `kache init`. Keep using cargo as usual.\nUse `kache stats` for a summary or `kache monitor` for live activity.")]
++#[command(name = "kache", version = VERSION, long_version = concat!(env!("CARGO_PKG_VERSION"), " (corbet build, upstream 2.2.0 + 10 patches)"), styles = term::clap_styles(), after_help = "Start with `kache init`. Keep using cargo as usual.\nUse `kache stats` for a summary or `kache monitor` for live activity.")]
  pub(crate) struct Cli {
      /// Machine-readable JSON on stdout, on commands that support it
      #[arg(long, global = true)]

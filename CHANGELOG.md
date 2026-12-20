@@ -4,6 +4,7 @@ Releases are per product, tagged `<product>-v<version>`.
 
 ## Unreleased
 
+- kache patch 0009: a version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper. Through sccache it could sleep for ever (an sccache server that cannot see the compiler panics in its request task and never replies) while cargo held `~/.cargo/.package-cache`, which queued every cargo of the host (51 minutes in the worst case seen). The release-number patch is now 0010 (`2.2.2` = upstream `2.2.0` with 10 patches); the release build checks the new patch's marker.
 - `contrib/sccache/`: the compile-cache wrapper `sccache-corbet` and its offline test, moved here byte for byte from the deployment's tools directory.
 
 ## celler 0.1.0
