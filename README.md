@@ -365,35 +365,13 @@ To move to a newer upstream release: change the tag and commit in `kache/upstrea
 version in `kache/pyproject.toml`, re-base the patches (`git apply` each in order on the new source;
 drop the ones upstream has taken), and dispatch the release.
 
-## celler: the Nix cache server, unpatched
-
-The fleet's Nix binary cache is Celler ([celler-cache/celler](https://github.com/celler-cache/celler), Apache-2.0).
-Upstream publishes no binaries, so this repository compiles its exact source and publishes the result as a release.
-Celler runs here without patches.
-
-| File | What it holds |
-|---|---|
-| `celler/upstream.toml` | The upstream repository and one exact commit. The release build fetches that commit and refuses anything else. |
-| `celler/pyproject.toml` | The release number (not a Python project: the one file a release table can read a version from). Upstream's own version stays at 0.1.0, so the number is ours and rises by one step in the commit that moves the pin. |
-| `.ci/release-build-celler.sh` | The release build: fetch, compile, check. |
-
-A release is the product `celler` (`[release.celler]` in `.ci/ccid.toml`): dispatch the workflow
-`release-celler` on `main`. It builds two static x86_64 Linux programs (musl), `cellerd` (the server)
-and `celler` (the client), and publishes them as `cellerd-v<version>-x86_64-unknown-linux-musl` and
-`celler-v<version>-x86_64-unknown-linux-musl` beside `SHA256SUMS`, in the release tagged
-`celler-v<version>`. A deployment takes the files by version and checksum. Nothing is compiled on a commit.
-
-## Cache sync and mirror jobs (`contrib/celler`)
-
-`contrib/celler/` holds the two shell jobs that keep a Celler cache complete for a signed deployment set (`celler-fleet-sync.sh`) and push the closures some hosts read first to a second Celler (`celler-fleet-mirror.sh`). Each script's header and [contrib/celler/README.md](contrib/celler/README.md) list its environment settings; the test is `bash contrib/celler/celler-fleet.test.sh` (stub `celler`, `nix-store`, `nix` and `curl`). They are kept as they are until each is rewritten into Rust.
-
 ## Compile-cache wrapper (`contrib/sccache`)
 
 `contrib/sccache/sccache-corbet` is the wrapper the fleet sets as `RUSTC_WRAPPER`, `CC` and `CXX`: it runs sccache when a server of its class already runs or the cache answers within 3 s, and the compiler directly otherwise, so a cache outage costs speed, never a build. `contrib/sccache/sccache-corbet.test.sh` is its offline test (needs `python3`); see `contrib/sccache/README.md`.
 
 ## Deployment
 
-The `ccch` crate itself (edge, play, sweep) has no binary release yet: version 0.1.0 is a tag of the source, built with `cargo build --release`. The releases `kache-v<version>` and `celler-v<version>` are the published products (see above); `CHANGELOG.md` lists them.
+The `ccch` crate itself (edge, play, sweep) has no binary release yet: version 0.1.0 is a tag of the source, built with `cargo build --release`. The release `kache-v<version>` is the published product (see above); `CHANGELOG.md` lists them. `celler` and `cellertools` now live in `corbet-forge/cido`.
 
 Deployment lives in the family repository nixcache (the cache edge):
 [nixcache](https://git.corbet.ch/corbet-nix/nixcache).
