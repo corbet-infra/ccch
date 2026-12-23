@@ -953,6 +953,11 @@ pub async fn serve(edge: Arc<Edge>) -> Result<()> {
                         continue;
                     }
                 };
+                // An answer's headers and body leave in separate writes. With Nagle's algorithm the
+                // body of a small object waits for the client's delayed acknowledgement (41 ms).
+                if let Err(e) = stream.set_nodelay(true) {
+                    tracing::debug!("TCP_NODELAY not set: {e}");
+                }
                 let edge = edge.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req| handle(edge.clone(), req));
@@ -975,6 +980,115 @@ pub async fn serve(edge: Arc<Edge>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::class::Class;
+    use crate::creds::KeyPair;
+
+    /// A small object on a kept connection is answered at once. Its headers and its body leave in
+    /// two writes, so without TCP_NODELAY the body waits for the client's delayed acknowledgement:
+    /// about 41 ms per request on loopback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn small_objects_on_a_kept_connection_are_not_delayed() {
+        let d = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = format!("127.0.0.1:{port}");
+        let cfg: Arc<Config> = Arc::new(
+            toml::from_str(&format!(
+                r#"
+edge_id = "test"
+listen = ["{addr}"]
+store_dir = "{root}/store"
+spool_dir = "{root}/spool"
+[backend]
+endpoint = "http://127.0.0.1:9"
+region = "r"
+bucket = "b"
+credentials_file = "unused"
+[barrier]
+relative = 0.05
+absolute_gib = 100.0
+[[bucket]]
+name = "nix"
+prefix = "nix/"
+class = "nix"
+anonymous_read = true
+"#,
+                root = d.path().display()
+            ))
+            .unwrap(),
+        );
+        let store = Store::open_root(&cfg.store_dir).unwrap();
+        let body = vec![7u8; 20_000];
+        let tmp = d.path().join("object");
+        std::fs::write(&tmp, &body).unwrap();
+        let meta = store::Meta {
+            key: "nix/small".into(),
+            size: body.len() as u64,
+            etag: "x".into(),
+            content_type: None,
+            sha256: None,
+            written: crate::now_unix(),
+        };
+        store.commit(Class::Nix, &tmp, &meta).unwrap();
+        let kp = KeyPair {
+            access_key: "a".into(),
+            secret_key: "s".into(),
+        };
+        let edge = Edge::new(
+            cfg.clone(),
+            store.clone(),
+            Backend::new("http://127.0.0.1:9", "r", "b", kp).unwrap(),
+            Arc::new(Spool::open(&cfg.spool_dir, &store).unwrap()),
+            Arc::new(ReadLog::open("test", &cfg.spool_dir).unwrap()),
+            Arc::new(Metrics::new(None)),
+        )
+        .unwrap();
+        tokio::spawn(serve(Arc::new(edge)));
+
+        let mut times = tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match std::net::TcpStream::connect(&addr) {
+                    Ok(s) => break s,
+                    Err(e) => assert!(start.elapsed().as_secs() < 10, "no server: {e}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut stream = stream;
+            (0..60)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    stream
+                        .write_all(b"GET /nix/small HTTP/1.1\r\nHost: x\r\n\r\n")
+                        .unwrap();
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+                    while line != "\r\n" {
+                        line.clear();
+                        reader.read_line(&mut line).unwrap();
+                    }
+                    let mut got = vec![0; 20_000];
+                    reader.read_exact(&mut got).unwrap();
+                    t.elapsed()
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!("median time of a 20 kB answer: {median:?}");
+        assert!(median.as_millis() < 20, "median {median:?}");
+    }
 
     #[test]
     fn ranges() {
