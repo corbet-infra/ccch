@@ -351,7 +351,8 @@ The patches, re-based onto upstream v2.5.1 (the newest tag on 2026-12-23), which
 | 0007 | An empty credential chain never spawns a shared daemon; the service refuses it | Not taken |
 | 0008 | Clone across filesystems through `copy_file_range` (see `kache/patches/UPSTREAM-0008.md`) | Not taken |
 | 0009 | A version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper | Not taken |
-| 0010 | The release number and the `--version` marker | Ours |
+| 0010 | When the store deletes for size or free space, what is slow to rebuild is kept longer | Not taken (upstream has the value ranking only as a shadow comparison) |
+| 0011 | The release number and the `--version` marker | Ours |
 
 ### Releases
 

@@ -1,0 +1,152 @@
+From: "Julian Y. Richard Corbet"
+ <48553615+julian-corbet@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 18:30:00 +0100
+Subject: [PATCH] eviction: keep what is slow to rebuild
+
+Caches delete only when they hold too much, the least valuable first:
+value is the time an entry saves times how often it is used, per byte.
+The size-pressure ranking, which both the size sweep and the free-space
+floor use, counted uses, idle time and size but not the time saved.
+Multiply it by the entry's recorded compile time (unknown counts as 1 ms).
+Cache keys are untouched.
+
+The two shadow-comparison tests build their disagreement from idle time
+now, since the live policy and the value-density shadow agree on cost.
+---
+ crates/kache-store/src/eviction.rs    | 27 +++++++++++++++++++++++++--
+ crates/kache-store/src/store/tests.rs | 24 +++++++++++++-----------
+ 2 files changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/crates/kache-store/src/eviction.rs b/crates/kache-store/src/eviction.rs
+index 8d266baa..4e24f5d8 100644
+--- a/crates/kache-store/src/eviction.rs
++++ b/crates/kache-store/src/eviction.rs
+@@ -116,12 +116,17 @@ pub trait EvictionPolicy {
+ /// from dividing by zero — a fully-shared entry thus ranks as if it were
+ /// tiny, i.e. last among equally stale candidates.
+ ///
+-/// Note this score has no notion of what an entry costs to *rebuild*; see #594.
++/// The retention value is the time a hit saves, times how often the entry was
++/// asked for, per byte, aged by idle time: `compile_time_ms` multiplies the
++/// score, so of two entries used alike the one that is cheap to rebuild goes
++/// first. An unknown cost (0: an entry from before the cost was recorded) counts
++/// as one millisecond and leaves first among its equals.
+ pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
+     let idle = e.idle_hours.max(0.01);
+     let bytes = e.reclaimable_bytes.unwrap_or(e.size);
+     let size_mb = (bytes as f64 / 1_048_576.0).max(0.001);
+-    (e.hit_count as f64 + 1.0) / (idle * size_mb)
++    let saved_ms = e.compile_time_ms.max(1) as f64;
++    (e.hit_count as f64 + 1.0) * saved_ms / (idle * size_mb)
+ }
+ 
+ /// Size-pressure eviction: rank every entry by [`size_pressure_score`].
+@@ -133,6 +138,7 @@ impl EvictionPolicy for SizePressurePolicy {
+     }
+ 
+     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
++        tracing::debug!("size pressure ranks by rebuild time saved per byte");
+         let mut ranked: Vec<&EntryFeatures> = candidates.iter().collect();
+         // Outdated entries first: no checkout can ask for them until an old
+         // lockfile comes back. Then by score. NaN cannot arise from the
+@@ -397,6 +403,23 @@ mod tests {
+         );
+     }
+ 
++    /// Alike in size, age and use, the entry that is cheap to rebuild leaves
++    /// first, and a slow one outlives a fresher cheap one of the same size.
++    #[test]
++    fn size_pressure_keeps_what_is_slow_to_rebuild() {
++        let entry = |key, idle, compile_time_ms| EntryFeatures {
++            compile_time_ms,
++            ..feat(key, 1 << 20, 0, idle)
++        };
++        let order = SizePressurePolicy.select(&[
++            entry("slow-old", 48.0, 60_000),
++            entry("cheap-fresh", 2.0, 100),
++            entry("cheap-old", 48.0, 100),
++            entry("unknown", 48.0, 0),
++        ]);
++        assert_eq!(order, ["unknown", "cheap-old", "cheap-fresh", "slow-old"]);
++    }
++
+     #[test]
+     fn size_pressure_score_is_finite_at_the_clamps() {
+         assert!(size_pressure_score(&feat("fresh", 1024, 0, 0.0)).is_finite());
+diff --git a/crates/kache-store/src/store/tests.rs b/crates/kache-store/src/store/tests.rs
+index 3044d8dc..faa14df8 100644
+--- a/crates/kache-store/src/store/tests.rs
++++ b/crates/kache-store/src/store/tests.rs
+@@ -11930,10 +11930,10 @@ fn evict_fires_at_the_trigger_and_stops_at_the_target() {
+ /// kunobi-ninja/kache#594: a size-driven sweep records every tombstone
+ /// with the value-density shadow's verdict on the same entry, and the
+ /// demand stream splits by that verdict. The store here is built so the
+-/// two policies disagree: the live policy evicts the LARGEST stale entry
+-/// (huge but expensive to rebuild), while the shadow — ranking by
+-/// rebuild cost per reclaimable byte — would have kept it and evicted
+-/// the small cheap one instead.
++/// two policies disagree: the live policy evicts the huge entry that has
++/// been idle for weeks, while the shadow — ranking by rebuild cost per
++/// reclaimable byte alone — would have kept it and evicted the small,
++/// recently used one instead.
+ #[test]
+ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
+     let dir = tempfile::tempdir().unwrap();
+@@ -11942,8 +11942,8 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
+     let store = Store::open(&config).unwrap();
+ 
+     for (key, bytes, fill, compile_ms) in [
+-        ("huge_expensive", 400_000usize, b'a', 60_000u64),
+-        ("small_cheap", 100_000usize, b'b', 1u64),
++        ("huge_expensive", 400_000usize, b'a', 1_000u64),
++        ("small_cheap", 100_000usize, b'b', 100u64),
+     ] {
+         let src = dir.path().join(format!("{key}.rlib"));
+         std::fs::write(&src, vec![fill; bytes]).unwrap();
+@@ -11966,7 +11966,8 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
+     store
+         .db
+         .execute(
+-            "UPDATE entries SET last_accessed = datetime('now', '-1 hour')",
++            "UPDATE entries SET last_accessed = datetime('now',
++                 CASE cache_key WHEN 'huge_expensive' THEN '-1000 hours' ELSE '-1 hour' END)",
+             [],
+         )
+         .unwrap();
+@@ -11981,7 +11982,7 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
+ 
+     // The tombstone carries the shadow's dissent: for the same 95 KB
+     // budget the value-density ranking would have taken small_cheap
+-    // (density ~10 ms/MB) and kept huge_expensive (~150,000 ms/MB).
++    // (density ~1,000 ms/MB) and kept huge_expensive (~2,600 ms/MB).
+     let (shadow_policy, shadow_would_evict): (String, i64) = store
+         .db
+         .query_row(
+@@ -12048,7 +12049,7 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
+     let store = Store::open(&config).unwrap();
+ 
+     for (key, bytes, fill, compile_ms) in [
+-        ("huge_expensive", 400_000usize, b'a', 60_000u64),
++        ("huge_expensive", 400_000usize, b'a', 1_000u64),
+         ("small_cheap", 100_000usize, b'b', 7u64),
+     ] {
+         let src = dir.path().join(format!("{key}.rlib"));
+@@ -12073,7 +12074,8 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
+         store
+             .db
+             .execute(
+-                "UPDATE entries SET last_accessed = datetime('now', '-1 hour')",
++                "UPDATE entries SET last_accessed = datetime('now',
++                 CASE cache_key WHEN 'huge_expensive' THEN '-1000 hours' ELSE '-1 hour' END)",
+                 [],
+             )
+             .unwrap();
+@@ -12123,7 +12125,7 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
+     assert!(store.get("huge_expensive").unwrap().is_none());
+     assert!(store.get("small_cheap").unwrap().is_some());
+     let used = store.shadow_counterfactual().unwrap();
+-    assert_eq!(used.live.demanded_compile_time_ms, 60_000);
++    assert_eq!(used.live.demanded_compile_time_ms, 1_000);
+     assert_eq!(used.shadow.demanded_compile_time_ms, 7);
+ 
+     // A later sweep that wants the same victim again keeps its first record,
