@@ -25,16 +25,16 @@ unset); repeated -L, the `-L dir` spelling and an empty value keep the key; a
 repeated -rpath re-keys; rlibs and cross links ignore the flags; the
 normalisation itself.
 ---
- src/cache_key.rs       |  48 +++++++++++++++++++
- src/cache_key/tests.rs | 103 +++++++++++++++++++++++++++++++++++++++++
+ src/cache_key.rs       |  48 +++++++++++++++++++++++
+ src/cache_key/tests.rs | 103 +++++++++++++++++++++++++++++++++++++++++++++++++
  src/key_env.rs         |   1 +
  3 files changed, 152 insertions(+)
 
 diff --git a/src/cache_key.rs b/src/cache_key.rs
-index c7517d3..dd4ad26 100644
+index a303381d..40fa1731 100644
 --- a/src/cache_key.rs
 +++ b/src/cache_key.rs
-@@ -11044,6 +11044,36 @@ where
+@@ -12470,6 +12470,36 @@ where
      Ok(())
  }
  
@@ -71,7 +71,7 @@ index c7517d3..dd4ad26 100644
  /// Fold hashed CRT/startup/libc objects (Linux) and SDK identity (macOS)
  /// into linked-output keys. Injected probes keep the gating testable without
  /// running host tools.
-@@ -11135,6 +11165,24 @@ where
+@@ -12561,6 +12591,24 @@ where
              args.crate_name.as_deref().unwrap_or("unknown"),
              linker
          );
@@ -97,10 +97,10 @@ index c7517d3..dd4ad26 100644
  
      if running_on_macos && host.split('-').any(|component| component == "darwin") {
 diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
-index cec513f..d63df3c 100644
+index a358a5ef..6767d144 100644
 --- a/src/cache_key/tests.rs
 +++ b/src/cache_key/tests.rs
-@@ -489,6 +489,109 @@ fn runtime_fold_key(
+@@ -504,6 +504,109 @@ fn runtime_fold_key(
      Ok(hasher.finalize().to_hex().to_string())
  }
  
@@ -211,7 +211,7 @@ index cec513f..d63df3c 100644
  fn native_linux_linked_outputs_key_crt_object_hashes() {
      let args = parsed_linked_bin(None);
 diff --git a/src/key_env.rs b/src/key_env.rs
-index 587396a..3f43b77 100644
+index 587396a8..3f43b773 100644
 --- a/src/key_env.rs
 +++ b/src/key_env.rs
 @@ -28,6 +28,7 @@ pub(crate) const KEY_ENV_VARS: &[&str] = &[
@@ -222,6 +222,3 @@ index 587396a..3f43b77 100644
      "OUT_DIR",
      "RUSTC_BOOTSTRAP",
      "RUSTFLAGS",
--- 
-2.55.0
-

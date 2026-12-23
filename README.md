@@ -338,19 +338,20 @@ package compiles upstream's exact source with them and publishes the result as a
 | `kache/patches/` | The patches, applied in file name order. |
 | `.ci/release-build-kache.sh` | The release build: fetch, apply, compile, check. |
 
-The patches (0001 to 0007 unchanged from the ones the fleet has run; 0010 only sets the release number), and whether the current upstream release
-(v2.5.1) has them:
+The patches, re-based onto upstream v2.5.1 (the newest tag on 2026-12-23), which has taken none of them:
 
-| Patch | What it changes | In upstream v2.5.1 |
+| Patch | What it changes | Upstream v2.5.1 |
 |---|---|---|
-| 0001 | Native-link tools are keyed by release identity, not by file bytes | No (upstream's own placement change, #1663, touches the same code; the patch no longer applies) |
-| 0002 | A link driver's answer is never remembered past its environment | No (the memo is still read) |
-| 0003 | An index on the blob sizes, for the size check after every upload | No |
-| 0004 | A native link is keyed on the Nix cc wrapper's `NIX_LDFLAGS` | No (applies cleanly) |
-| 0005 | Without credentials the S3 remote reads unsigned and skips every write | No (only a test helper) |
-| 0006 | Skipped anonymous uploads are counted as skipped; `doctor` names the anonymity | No |
-| 0007 | An empty credential chain never spawns a shared daemon; the service refuses it | No |
-| 0009 | A version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper | Not checked (0008 has no row here; see `kache/patches/UPSTREAM-0008.md`) |
+| 0001 | Native-link tools are keyed by release identity, not by file bytes | Not taken. It keys a link driver named by `-C linker` by the driver's bytes (#1994), which stands beside this |
+| 0002 | A link driver's answer is never remembered past its environment | Not taken |
+| 0003 | An index on the blob sizes, for the size check after every upload (index generation 18) | Not taken. Its generation 17 is another change |
+| 0004 | A native link is keyed on the Nix cc wrapper's `NIX_LDFLAGS` | Not taken |
+| 0005 | Without credentials the S3 remote reads unsigned and skips every write | Not taken (also covers its separate pull-request bucket) |
+| 0006 | Skipped anonymous uploads are counted as skipped; `doctor` names the anonymity | Not taken |
+| 0007 | An empty credential chain never spawns a shared daemon; the service refuses it | Not taken |
+| 0008 | Clone across filesystems through `copy_file_range` (see `kache/patches/UPSTREAM-0008.md`) | Not taken |
+| 0009 | A version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper | Not taken |
+| 0010 | The release number and the `--version` marker | Ours |
 
 ### Releases
 

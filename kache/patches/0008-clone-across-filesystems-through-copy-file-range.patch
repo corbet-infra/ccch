@@ -52,17 +52,15 @@ KACHE_TEST_XDEV_DIRS="<dirA>:<dirB>" names two directories on different
 filesystems (try_reflink, and the restore byte counters through
 link_to_target). Without the variable they do nothing.
 ---
- crates/kache-fs/src/copy.rs                   | 282 +++++++++-
- crates/kache-fs/src/lib.rs                    |   2 +
- crates/kache-fs/src/linux.rs                  |   9 +
- crates/kache-fs/src/xdev.rs                   | 526 ++++++++++++++++++
- .../tests/cross_filesystem_clone.rs           |  86 +++
+ crates/kache-fs/src/copy.rs                        | 282 ++++++++++-
+ crates/kache-fs/src/lib.rs                         |   2 +
+ crates/kache-fs/src/linux.rs                       |   9 +
+ crates/kache-fs/src/xdev.rs                        | 526 +++++++++++++++++++++
+ crates/kache-store/tests/cross_filesystem_clone.rs |  86 ++++
  5 files changed, 893 insertions(+), 12 deletions(-)
- create mode 100644 crates/kache-fs/src/xdev.rs
- create mode 100644 crates/kache-store/tests/cross_filesystem_clone.rs
 
 diff --git a/crates/kache-fs/src/copy.rs b/crates/kache-fs/src/copy.rs
-index 6569b42..514e0db 100644
+index 6569b426..514e0db9 100644
 --- a/crates/kache-fs/src/copy.rs
 +++ b/crates/kache-fs/src/copy.rs
 @@ -76,29 +76,64 @@ fn native_reflink_macos(src: &Path, dst: &Path) -> io::Result<()> {
@@ -371,7 +369,7 @@ index 6569b42..514e0db 100644
 +    }
  }
 diff --git a/crates/kache-fs/src/lib.rs b/crates/kache-fs/src/lib.rs
-index d7e4267..72dd03e 100644
+index 093dddc6..710beff3 100644
 --- a/crates/kache-fs/src/lib.rs
 +++ b/crates/kache-fs/src/lib.rs
 @@ -49,6 +49,8 @@ mod extents;
@@ -384,7 +382,7 @@ index d7e4267..72dd03e 100644
  /// How a file's blocks are shared with other files.
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 diff --git a/crates/kache-fs/src/linux.rs b/crates/kache-fs/src/linux.rs
-index 6b6a48b..92ca5c0 100644
+index 6b6a48b9..92ca5c05 100644
 --- a/crates/kache-fs/src/linux.rs
 +++ b/crates/kache-fs/src/linux.rs
 @@ -98,6 +98,15 @@ fn fiemap(file: &File) -> io::Result<Option<Accounting>> {
@@ -405,7 +403,7 @@ index 6b6a48b..92ca5c0 100644
  }
 diff --git a/crates/kache-fs/src/xdev.rs b/crates/kache-fs/src/xdev.rs
 new file mode 100644
-index 0000000..8219166
+index 00000000..82191664
 --- /dev/null
 +++ b/crates/kache-fs/src/xdev.rs
 @@ -0,0 +1,526 @@
@@ -937,7 +935,7 @@ index 0000000..8219166
 +}
 diff --git a/crates/kache-store/tests/cross_filesystem_clone.rs b/crates/kache-store/tests/cross_filesystem_clone.rs
 new file mode 100644
-index 0000000..a574252
+index 00000000..a5742523
 --- /dev/null
 +++ b/crates/kache-store/tests/cross_filesystem_clone.rs
 @@ -0,0 +1,86 @@
@@ -1027,6 +1025,3 @@ index 0000000..a574252
 +        let _ = fs::remove_file(&source);
 +    }
 +}
--- 
-2.55.0
-

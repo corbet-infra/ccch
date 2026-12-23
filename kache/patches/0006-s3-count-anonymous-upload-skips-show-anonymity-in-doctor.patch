@@ -8,19 +8,19 @@ Subject: [PATCH] s3: count anonymous upload skips as skipped, show anonymity
  crates/kache-protocol/src/lib.rs             |   6 +
  crates/kache-protocol/tests/compatibility.rs |   1 +
  src/cache_remote.rs                          |  12 ++
- src/cli.rs                                   |  92 +++++++--
- src/cli/tests.rs                             | 185 ++++++++++++++++++-
- src/daemon.rs                                |  60 ++++++
- src/daemon/tests.rs                          | 178 ++++++++++++++++++
+ src/cli.rs                                   |  92 ++++++++++---
+ src/cli/tests.rs                             | 185 +++++++++++++++++++++++++--
+ src/daemon.rs                                |  60 +++++++++
+ src/daemon/tests.rs                          | 178 ++++++++++++++++++++++++++
  src/daemon_lifecycle.rs                      |   1 +
- src/remote_backend.rs                        |  35 ++++
+ src/remote_backend.rs                        |  35 +++++
  9 files changed, 542 insertions(+), 28 deletions(-)
 
 diff --git a/crates/kache-protocol/src/lib.rs b/crates/kache-protocol/src/lib.rs
-index 258ad20..1bdfc59 100644
+index 1b74ccd6..3b100238 100644
 --- a/crates/kache-protocol/src/lib.rs
 +++ b/crates/kache-protocol/src/lib.rs
-@@ -221,6 +221,12 @@ pub struct DaemonHealth {
+@@ -225,6 +225,12 @@ pub struct DaemonHealth {
      /// from the lifecycle control endpoint, which does not carry it.
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub remote_readonly: Option<bool>,
@@ -34,7 +34,7 @@ index 258ad20..1bdfc59 100644
  
  /// The configuration the daemon loaded at startup, carried in every
 diff --git a/crates/kache-protocol/tests/compatibility.rs b/crates/kache-protocol/tests/compatibility.rs
-index c19d14e..0dd9223 100644
+index a29f3e79..6909627d 100644
 --- a/crates/kache-protocol/tests/compatibility.rs
 +++ b/crates/kache-protocol/tests/compatibility.rs
 @@ -107,6 +107,7 @@ fn clients_cannot_inject_daemon_prefetch_attribution() {
@@ -46,7 +46,7 @@ index c19d14e..0dd9223 100644
      let config: EffectiveConfig = from_value(json!({
          "max_size": 1024, "cache_dir": "/cache", "runtime_dir": "/run",
 diff --git a/src/cache_remote.rs b/src/cache_remote.rs
-index 949ccbe..843573c 100644
+index 949ccbe1..843573cf 100644
 --- a/src/cache_remote.rs
 +++ b/src/cache_remote.rs
 @@ -61,6 +61,12 @@ pub trait CacheRemote: Send + Sync {
@@ -76,10 +76,10 @@ index 949ccbe..843573c 100644
          self.layout().exists_entry(cache_key, crate_name).await
      }
 diff --git a/src/cli.rs b/src/cli.rs
-index 5e33bec..75bb84e 100644
+index 317c04c8..0afba5f2 100644
 --- a/src/cli.rs
 +++ b/src/cli.rs
-@@ -7675,31 +7675,70 @@ pub(crate) struct Check {
+@@ -7826,31 +7826,70 @@ pub(crate) struct Check {
  
  /// Doctor's "Remote writes" check. A daemon keeps the write mode it started
  /// with, so it can skip the uploads of a writable process; the daemon is asked
@@ -165,7 +165,7 @@ index 5e33bec..75bb84e 100644
      }
  }
  
-@@ -8261,12 +8300,15 @@ pub fn doctor(
+@@ -8412,12 +8451,15 @@ pub fn doctor(
              detail: remote.describe(),
              fix: None,
          });
@@ -183,7 +183,7 @@ index 5e33bec..75bb84e 100644
          checks.push(Check {
              label: "Remote access",
              pass: access.pass,
-@@ -8717,8 +8759,13 @@ const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
+@@ -8868,8 +8910,13 @@ const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
  
  /// Probe the remote with a GET for a key that is never written. A miss means
  /// the store answered and the credentials were accepted; unlike a HEAD, a
@@ -199,7 +199,7 @@ index 5e33bec..75bb84e 100644
      let region = match &remote.backend {
          crate::config::RemoteBackendConfig::S3(s3) => Some(s3.region.clone()),
          crate::config::RemoteBackendConfig::Filesystem(_)
-@@ -8727,6 +8774,7 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
+@@ -8878,6 +8925,7 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
      };
      let key = crate::config::join_remote_key(&remote.prefix, "kache-doctor-probe");
      let mut credentials = None;
@@ -207,7 +207,7 @@ index 5e33bec..75bb84e 100644
      let result = tokio::runtime::Builder::new_current_thread()
          .enable_all()
          .build()
-@@ -8734,12 +8782,16 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
+@@ -8885,12 +8933,16 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
          .and_then(|runtime| {
              runtime.block_on(async {
                  let backend = crate::remote_backend::create_backend(remote, pool_idle_secs).await?;
@@ -226,7 +226,7 @@ index 5e33bec..75bb84e 100644
  
  async fn probe_remote(
 diff --git a/src/cli/tests.rs b/src/cli/tests.rs
-index 91b01fe..6c5af10 100644
+index c771ccf8..b3a6de54 100644
 --- a/src/cli/tests.rs
 +++ b/src/cli/tests.rs
 @@ -392,6 +392,109 @@ fn remote_access_names_the_credential_source_and_a_stopped_chain() {
@@ -339,7 +339,7 @@ index 91b01fe..6c5af10 100644
  /// A transport whose GET never answers.
  struct Silent;
  
-@@ -5645,7 +5748,12 @@ fn stats_show_a_read_only_daemon_to_a_writable_process() {
+@@ -5665,7 +5768,12 @@ fn stats_show_a_read_only_daemon_to_a_writable_process() {
  /// daemon only when this process could upload.
  #[test]
  fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
@@ -353,7 +353,7 @@ index 91b01fe..6c5af10 100644
      assert!(!check.pass, "{}", check.detail);
      assert!(
          check.detail.contains("daemon is read-only"),
-@@ -5658,14 +5766,13 @@ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
+@@ -5678,14 +5786,13 @@ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
              .as_deref()
              .is_some_and(|fix| fix.contains("kache daemon restart"))
      );
@@ -374,7 +374,7 @@ index 91b01fe..6c5af10 100644
              panic!("a process that cannot upload must not ask the daemon")
          });
          assert!(check.pass);
-@@ -5676,6 +5783,68 @@ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
+@@ -5696,6 +5803,68 @@ fn doctor_flags_a_read_only_daemon_for_a_writable_process() {
      }
  }
  
@@ -444,10 +444,10 @@ index 91b01fe..6c5af10 100644
  /// whose `Remote` label is followed by a colon or at least two spaces.
  fn action_remote_value(lines: &[String]) -> Option<String> {
 diff --git a/src/daemon.rs b/src/daemon.rs
-index a54b561..73c9c9f 100644
+index 725374d4..4b37d44d 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
-@@ -3163,6 +3163,12 @@ impl Daemon {
+@@ -3363,6 +3363,12 @@ impl Daemon {
                  version: self.version.clone(),
                  build_epoch: build_epoch(),
                  remote_readonly: Some(self.config.remote_readonly),
@@ -460,7 +460,7 @@ index a54b561..73c9c9f 100644
              }),
              ..Response::ok()
          }
-@@ -3830,6 +3836,27 @@ impl Daemon {
+@@ -4043,6 +4049,27 @@ impl Daemon {
              return Response::ok();
          }
  
@@ -488,7 +488,7 @@ index a54b561..73c9c9f 100644
          tracing::debug!(
              crate_name = job.crate_name,
              key = key_short,
-@@ -9385,6 +9412,7 @@ fn fetch_daemon_health(config: &Config) -> Result<DaemonHealth> {
+@@ -9780,6 +9807,7 @@ fn fetch_daemon_health(config: &Config) -> Result<DaemonHealth> {
              version: health.build,
              build_epoch: health.revision,
              remote_readonly: None,
@@ -496,7 +496,7 @@ index a54b561..73c9c9f 100644
          });
      }
      let response = send_request_with_timeout(
-@@ -9409,6 +9437,38 @@ pub(crate) fn daemon_remote_readonly(config: &Config) -> Option<bool> {
+@@ -9804,6 +9832,38 @@ pub(crate) fn daemon_remote_readonly(config: &Config) -> Option<bool> {
      parse_daemon_health(&response).ok()?.remote_readonly
  }
  
@@ -536,10 +536,10 @@ index a54b561..73c9c9f 100644
      let response: Response = serde_json::from_str(response)?;
      anyhow::ensure!(response.ok, "daemon rejected readiness check");
 diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
-index 971cbcf..29bb166 100644
+index 5c5ed0c0..844e9887 100644
 --- a/src/daemon/tests.rs
 +++ b/src/daemon/tests.rs
-@@ -2185,6 +2185,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+@@ -2425,6 +2425,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                      version: VERSION.into(),
                      build_epoch: build_epoch(),
                      remote_readonly: None,
@@ -547,7 +547,7 @@ index 971cbcf..29bb166 100644
                  }),
                  ..Response::ok()
              },
-@@ -2196,6 +2197,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+@@ -2436,6 +2437,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                      version: "0.0.1".into(),
                      build_epoch: 1,
                      remote_readonly: None,
@@ -555,7 +555,7 @@ index 971cbcf..29bb166 100644
                  }),
                  ..Response::ok()
              },
-@@ -2207,6 +2209,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+@@ -2447,6 +2449,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                      version: String::new(),
                      build_epoch: 1,
                      remote_readonly: None,
@@ -563,7 +563,7 @@ index 971cbcf..29bb166 100644
                  }),
                  ..Response::ok()
              },
-@@ -2218,6 +2221,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
+@@ -2458,6 +2461,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                      version: "999.0.0".into(),
                      build_epoch: 1,
                      remote_readonly: None,
@@ -571,7 +571,7 @@ index 971cbcf..29bb166 100644
                  }),
                  ..Response::ok()
              },
-@@ -5358,6 +5362,7 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
+@@ -5890,6 +5894,7 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
              version: "v1".into(),
              build_epoch: 7,
              remote_readonly: None,
@@ -579,7 +579,7 @@ index 971cbcf..29bb166 100644
          }
      );
      for response in [
-@@ -5366,6 +5371,15 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
+@@ -5898,6 +5903,15 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
      ] {
          assert_eq!(parse_daemon_health(response).unwrap().build_epoch, 0);
      }
@@ -595,7 +595,7 @@ index 971cbcf..29bb166 100644
      assert_eq!(
          serde_json::to_string(&Request::Health).unwrap(),
          r#""health""#
-@@ -5373,6 +5387,92 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
+@@ -5905,6 +5919,92 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
      assert!(!Request::Health.is_build_activity());
  }
  
@@ -688,7 +688,7 @@ index 971cbcf..29bb166 100644
  #[tokio::test]
  async fn readiness_roundtrip_does_not_wait_for_the_store() {
      let dir = tempfile::tempdir().unwrap();
-@@ -7213,6 +7313,84 @@ async fn test_do_upload_failure_records_v3_transfer_timestamps() {
+@@ -7748,6 +7848,84 @@ async fn test_do_upload_failure_records_v3_transfer_timestamps() {
      assert_v3_transfer_timestamps(&latest_transfer(&daemon));
  }
  
@@ -774,10 +774,10 @@ index 971cbcf..29bb166 100644
  async fn test_handle_build_started_falls_back_to_local_planning() {
      // With a remote configured but no planner endpoint (resolve_prefetch_plan
 diff --git a/src/daemon_lifecycle.rs b/src/daemon_lifecycle.rs
-index b618c56..61c166a 100644
+index 2c8cb247..a41dd033 100644
 --- a/src/daemon_lifecycle.rs
 +++ b/src/daemon_lifecycle.rs
-@@ -124,6 +124,7 @@ fn observe(config: &Config, deadline: Instant) -> Result<ObservedOwner> {
+@@ -137,6 +137,7 @@ fn observe(config: &Config, deadline: Instant) -> Result<ObservedOwner> {
                      version: health.build,
                      build_epoch: health.revision,
                      remote_readonly: None,
@@ -786,7 +786,7 @@ index b618c56..61c166a 100644
              } else {
                  ObservedOwner::Pending
 diff --git a/src/remote_backend.rs b/src/remote_backend.rs
-index 0acd21a..171a248 100644
+index 00721c6b..d87e6979 100644
 --- a/src/remote_backend.rs
 +++ b/src/remote_backend.rs
 @@ -211,6 +211,13 @@ pub trait RemoteBackend: Send + Sync {
@@ -831,9 +831,9 @@ index 0acd21a..171a248 100644
  }
  
  /// Whether `error` came from signing the request, which happens before it is
-@@ -1633,6 +1654,10 @@ impl RemoteBackend for PullRequestBackend {
+@@ -1683,6 +1704,10 @@ impl RemoteBackend for PullRequestBackend {
      fn describe(&self, key: &str) -> String {
-         self.inner.describe(key)
+         self.reader.describe(key)
      }
 +
 +    fn is_anonymous(&self) -> bool {
@@ -842,7 +842,7 @@ index 0acd21a..171a248 100644
  }
  
  #[cfg(test)]
-@@ -3439,6 +3464,16 @@ mod tests {
+@@ -3608,6 +3633,16 @@ mod tests {
          assert_eq!(memory_backend().credential_source(), None);
      }
  
@@ -859,6 +859,3 @@ index 0acd21a..171a248 100644
      /// Hold every S3 credential source empty while the backend builds and
      /// reads, so the probe finds nothing: explicit keys, the selected
      /// profile and its files, web identity, ECS, and the EC2 metadata
--- 
-2.55.0
-

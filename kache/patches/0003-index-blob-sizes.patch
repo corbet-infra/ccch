@@ -6,16 +6,16 @@ Subject: [PATCH] store: index blob sizes
 
 The daemon asks physical_size (SUM(blobs.size)) after every upload, before the size-pressure decision: a scan of every blob row and its 64-character hash. An index on blobs(size) answers it from a narrow b-tree; blobs_at_least (about two fifths of the blobs pass its 64 KiB floor) keeps its table scan (NOT INDEXED), which is five times faster than the index there.
 
-INDEX_SCHEMA_GENERATION 17. The pending-durability index of the earlier form of this patch is upstream's own now (idx_entries_durability_pending, generation 14).
+INDEX_SCHEMA_GENERATION 18: upstream 2.5 took 17 for entries.registry_package, and stores our 2.2.x builds stamped 17 lack that column, so they run the DDL again. The pending-durability index of the earlier form of this patch is upstream's own now (idx_entries_durability_pending, generation 14).
 ---
- crates/kache-store/src/store.rs | 26 +++++++++++++++++---------
- 1 file changed, 17 insertions(+), 9 deletions(-)
+ crates/kache-store/src/store.rs | 28 +++++++++++++++++++---------
+ 1 file changed, 19 insertions(+), 9 deletions(-)
 
 diff --git a/crates/kache-store/src/store.rs b/crates/kache-store/src/store.rs
-index 6be82c8..08589c8 100644
+index 5b041fc0..cd1b8752 100644
 --- a/crates/kache-store/src/store.rs
 +++ b/crates/kache-store/src/store.rs
-@@ -1871,6 +1871,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
+@@ -2251,6 +2251,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
          "CREATE INDEX IF NOT EXISTS idx_entries_crate_name ON entries(crate_name);
           CREATE INDEX IF NOT EXISTS idx_entries_crate_unit ON entries(crate_name, unit_id);",
      )?;
@@ -26,13 +26,19 @@ index 6be82c8..08589c8 100644
  
      // Post-eviction demand tracking (kunobi-ninja/kache#594).
      //
-@@ -1983,7 +1987,17 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
- /// 15: `cc_preprocess_memos.shadowing`. An older release stamps 14 back, so
+@@ -2373,11 +2377,23 @@ fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
  ///    the open also checks for the column.
  /// 16: `cc_header_macros`, checked for the same reason.
--const INDEX_SCHEMA_GENERATION: i64 = 16;
-+/// 17: `idx_blobs_size`, so the size check stops scanning every blob row.
-+const INDEX_SCHEMA_GENERATION: i64 = 17;
+ /// 17: `entries.registry_package`, for lockfile-aware eviction order.
++/// 18: `idx_blobs_size`, so the size check stops scanning every blob row.
++///    Releases of ours before 2.5 stamped 17 for this index alone, without
++///    the column of upstream's 17, so their stores must run the DDL again.
+ ///
+ /// A release that finds a higher number leaves it (and skips the DDL): the
+ /// stamp only ever goes up. Releases before this rule stamp their own number
+ /// back, so a newer one runs its DDL once more after such an open.
+-const INDEX_SCHEMA_GENERATION: i64 = 17;
++const INDEX_SCHEMA_GENERATION: i64 = 18;
 +
 +/// Registered blob bytes, summed over `idx_blobs_size`.
 +const PHYSICAL_SIZE: &str = "SELECT COALESCE(SUM(size), 0) FROM blobs";
@@ -45,7 +51,7 @@ index 6be82c8..08589c8 100644
  
  /// Raise the refcount of every blob `cache_key` maps to at least the
  /// references all mappings hold on it. Run before giving this key's
-@@ -4807,20 +4821,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
+@@ -5408,20 +5424,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
      /// dir: SQLite, meta.json files, and any blob whose best-effort unlink
      /// was deferred sit outside this sum.
      pub fn physical_size(&self) -> Result<u64> {
@@ -68,6 +74,3 @@ index 6be82c8..08589c8 100644
          let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
              Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
          })?;
--- 
-2.55.0
-

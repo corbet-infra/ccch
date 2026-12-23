@@ -5,19 +5,32 @@ Date: Thu, 19 Nov 2026 12:20:22 +0100
 Subject: [PATCH] s3: empty chain never spawns a shared daemon, service refuses
 
 ---
- src/daemon.rs           | 363 +++++++++++++++++++++++++++++++++++++++-
- src/daemon/tests.rs     | 287 +++++++++++++++++++++++++++++++
+ src/cli/tests.rs        |   1 +
+ src/daemon.rs           | 363 +++++++++++++++++++++++++++++++++++++++++++++++-
+ src/daemon/tests.rs     | 287 ++++++++++++++++++++++++++++++++++++++
  src/daemon_lifecycle.rs |  14 ++
- src/main.rs             |  30 ++--
- src/remote_backend.rs   | 130 +++++++++++---
- src/wrapper/tests.rs    |   9 +
- 6 files changed, 798 insertions(+), 35 deletions(-)
+ src/main.rs             |  38 +++--
+ src/remote_backend.rs   | 164 +++++++++++++++++-----
+ src/wrapper/tests.rs    |   9 ++
+ 7 files changed, 823 insertions(+), 53 deletions(-)
 
+diff --git a/src/cli/tests.rs b/src/cli/tests.rs
+index b3a6de54..d74562ee 100644
+--- a/src/cli/tests.rs
++++ b/src/cli/tests.rs
+@@ -488,6 +488,7 @@ fn remote_access_reports_a_keyless_backend_as_anonymous() {
+             region: "us-east-1".to_string(),
+             profile: None,
+             user_agent: None,
++            pull_request_bucket: None,
+         }),
+     };
+     let (access, anonymous) = remote_access_check(&remote, 30);
 diff --git a/src/daemon.rs b/src/daemon.rs
-index 73c9c9f..1a04c27 100644
+index 4b37d44d..a35bf90c 100644
 --- a/src/daemon.rs
 +++ b/src/daemon.rs
-@@ -38,12 +38,12 @@ use std::num::NonZeroU64;
+@@ -41,12 +41,12 @@ use std::num::NonZeroU64;
  use std::path::{Path, PathBuf};
  use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
  use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -32,7 +45,7 @@ index 73c9c9f..1a04c27 100644
  use crate::events;
  use crate::remote_resilience::{
      BreakerPermit, KeyedSingleflight, NegativeKeyCache, RemoteBreaker, RemoteDeadline,
-@@ -6946,6 +6946,11 @@ pub fn run_server(
+@@ -7230,6 +7230,11 @@ pub fn run_server(
      provenance: &crate::config::ConfigFileProvenance,
      readiness: Option<kunobi_daemon::readiness::channel::Notifier>,
  ) -> Result<()> {
@@ -44,7 +57,7 @@ index 73c9c9f..1a04c27 100644
      // Acquire an exclusive file lock to guarantee only one daemon process runs
      // at a time.  We use a dedicated "daemon.run.lock" (separate from the
      // "daemon.lock" that start_daemon_background uses to serialize *spawning*)
-@@ -8836,6 +8841,19 @@ pub fn send_upload_job(
+@@ -9230,6 +9235,19 @@ pub fn send_upload_job(
      if config.remote_readonly {
          return Ok(());
      }
@@ -64,7 +77,7 @@ index 73c9c9f..1a04c27 100644
      let socket_path = config.socket_path();
  
      let job = UploadJob {
-@@ -9225,6 +9243,340 @@ fn hash_files_results_from_response_line(resp_str: &str) -> Result<Vec<HashFileR
+@@ -9620,6 +9638,340 @@ fn hash_files_results_from_response_line(resp_str: &str) -> Result<Vec<HashFileR
      Ok(resp.hash_results.unwrap_or_default())
  }
  
@@ -405,7 +418,7 @@ index 73c9c9f..1a04c27 100644
  /// Send the once-per-session build hint, starting the daemon when needed.
  /// Read-only consumers need the same daemon reads as writable builds.
  ///
-@@ -9257,6 +9609,13 @@ fn send_build_started_with(
+@@ -9652,6 +10004,13 @@ fn send_build_started_with(
              if config.remote.is_none() {
                  return;
              }
@@ -420,10 +433,10 @@ index 73c9c9f..1a04c27 100644
              match start() {
                  Ok(true) => {
 diff --git a/src/daemon/tests.rs b/src/daemon/tests.rs
-index 29bb166..9b8ed83 100644
+index 844e9887..dfb79893 100644
 --- a/src/daemon/tests.rs
 +++ b/src/daemon/tests.rs
-@@ -5473,6 +5473,293 @@ fn upload_mode_defaults_when_no_daemon_answers() {
+@@ -6005,6 +6005,293 @@ fn upload_mode_defaults_when_no_daemon_answers() {
      );
  }
  
@@ -718,10 +731,10 @@ index 29bb166..9b8ed83 100644
  async fn readiness_roundtrip_does_not_wait_for_the_store() {
      let dir = tempfile::tempdir().unwrap();
 diff --git a/src/daemon_lifecycle.rs b/src/daemon_lifecycle.rs
-index 61c166a..479d675 100644
+index a41dd033..0006fc92 100644
 --- a/src/daemon_lifecycle.rs
 +++ b/src/daemon_lifecycle.rs
-@@ -59,6 +59,20 @@ pub(super) fn ensure_outcome(config: &Config, force: bool) -> Result<Ensured> {
+@@ -67,6 +67,20 @@ fn ensure_with_lock(config: &Config, force: bool, wait_for_starter: bool) -> Res
              (!health.version.is_empty()).then_some(health.version),
          ));
      }
@@ -739,18 +752,22 @@ index 61c166a..479d675 100644
 +        );
 +        return Ok(Ensured::TimedOut);
 +    }
-     let socket = config.socket_path();
-     std::fs::create_dir_all(socket.parent().context("socket has no parent")?)?;
-     let Some(lock) = kunobi_daemon::readiness::wait_until(deadline, |_| {
+     super::prepare_daemon_socket_dir(config, &socket)?;
+     let start_lock = socket.with_extension("lock");
+     let lock = if wait_for_starter {
 diff --git a/src/main.rs b/src/main.rs
-index 6f908f0..6768b05 100644
+index e6ea7558..338dc7bd 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -1017,25 +1017,35 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
+@@ -1033,29 +1033,39 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
          }) => daemon::run_server(&config, &config_provenance, readiness),
          Some(Commands::Daemon {
-             command: Some(DaemonCommands::Start),
--        }) => match daemon::start(&config) {
+             command: Some(DaemonCommands::Start { if_idle }),
+-        }) => match if if_idle {
+-            daemon::start_for_compiler(&config)
+-        } else {
+-            daemon::start(&config)
+-        } {
 -            Ok(outcome) => {
 -                eprintln!("{}", daemon_start_message(&outcome));
 -                if !outcome.is_ready() {
@@ -759,7 +776,11 @@ index 6f908f0..6768b05 100644
 +                eprintln!("not starting a shared daemon: {error:#}");
 +                std::process::exit(1);
 +            }
-+            match daemon::start(&config) {
++            match if if_idle {
++                daemon::start_for_compiler(&config)
++            } else {
++                daemon::start(&config)
++            } {
 +                Ok(outcome) => {
 +                    eprintln!("{}", daemon_start_message(&outcome));
 +                    if !outcome.is_ready() {
@@ -793,7 +814,7 @@ index 6f908f0..6768b05 100644
              let ready = daemon::restart(&config)?;
              eprintln!("{}", daemon_restart_message(was_running, ready));
 diff --git a/src/remote_backend.rs b/src/remote_backend.rs
-index 171a248..7abb2eb 100644
+index d87e6979..09d67fe0 100644
 --- a/src/remote_backend.rs
 +++ b/src/remote_backend.rs
 @@ -1214,6 +1214,44 @@ fn kache_s3_keys() -> Option<Credential> {
@@ -877,7 +898,64 @@ index 171a248..7abb2eb 100644
      let mut backend = OpenDalBackend::new(
          create_s3_operator(config, pool_idle_secs, anonymous, credentials)?,
          format!("s3://{}", config.bucket),
-@@ -3565,12 +3594,12 @@ mod tests {
+@@ -1466,13 +1495,15 @@ async fn create_backend_with_upload_timeout(
+     upload_timeout_secs: u64,
+ ) -> Result<Arc<dyn RemoteBackend>> {
+     let backend = match &remote.backend {
+-        RemoteBackendConfig::S3(config) => s3_backend_with_upload_timeout(
+-            config,
+-            pool_idle_secs,
+-            kache_s3_keys(),
+-            upload_timeout_secs,
+-        )
+-        .await?,
++        RemoteBackendConfig::S3(config) => {
++            s3_backend_with_upload_timeout(
++                config,
++                pool_idle_secs,
++                kache_s3_keys(),
++                upload_timeout_secs,
++            )
++            .await?
++        }
+         RemoteBackendConfig::Gcs(config) => {
+             let mut backend = OpenDalBackend::new(
+                 create_gcs_operator(config, pool_idle_secs)?,
+@@ -1545,12 +1576,9 @@ pub async fn create_backend_for(
+             std::env::var("KACHE_PULL_REQUEST_S3_SECRET_KEY").ok(),
+         )?
+         .or_else(kache_s3_keys);
+-        Arc::new(s3_backend_with_upload_timeout(
+-            &pr,
+-            pool_idle_secs,
+-            keys,
+-            upload_timeout_secs,
+-        )?)
++        Arc::new(
++            s3_backend_with_upload_timeout(&pr, pool_idle_secs, keys, upload_timeout_secs).await?,
++        )
+     } else {
+         Arc::clone(&backend)
+     };
+@@ -1706,7 +1734,8 @@ impl RemoteBackend for PullRequestBackend {
+     }
+ 
+     fn is_anonymous(&self) -> bool {
+-        self.inner.is_anonymous()
++        // Only writes are skipped for being anonymous, and every write goes to `writer`.
++        self.writer.is_anonymous()
+     }
+ }
+ 
+@@ -3687,6 +3716,7 @@ mod tests {
+             region: "us-east-1".to_string(),
+             profile: None,
+             user_agent: None,
++            pull_request_bucket: None,
+         };
+         // The same call `create_backend` makes for S3, with the same
+         // key lookup: no `KACHE_S3_*` in this environment means `None`.
+@@ -3734,12 +3764,12 @@ mod tests {
          let (endpoint, requests) = mock_http_server(vec![]).await;
          let backend = keyless_s3_backend(endpoint).await;
          backend
@@ -892,7 +970,7 @@ index 171a248..7abb2eb 100644
                  .await
                  .unwrap(),
              PutIfAbsentResult::Unsupported
-@@ -3588,6 +3617,59 @@ mod tests {
+@@ -3757,6 +3787,60 @@ mod tests {
          );
      }
  
@@ -903,6 +981,7 @@ index 171a248..7abb2eb 100644
 +            region: "us-east-1".to_string(),
 +            profile: None,
 +            user_agent: None,
++            pull_request_bucket: None,
 +        }
 +    }
 +
@@ -952,12 +1031,23 @@ index 171a248..7abb2eb 100644
      /// Keyless reads against the live Frankfurt buckets, once the anonymous
      /// GetObject policy is live there: a client with no credential gets a HIT
      /// from the Frankfurt name and never attempts a write. Needs
-@@ -3627,10 +3709,10 @@ mod tests {
+@@ -3783,6 +3867,7 @@ mod tests {
+                 region: "us-east-1".to_string(),
+                 profile: None,
+                 user_agent: None,
++                pull_request_bucket: None,
+             }),
+         };
+         let backend = create_backend(&remote, 30).await.unwrap();
+@@ -3796,10 +3881,13 @@ mod tests {
          // touching the network (the bucket policy would refuse a PUT with
          // 403 if one were sent).
          let probe_key = format!("{key}-anon-write-probe");
 -        backend.put(&probe_key, b"x".to_vec(), None).await.unwrap();
-+        backend.put(&probe_key, b"x".to_vec().into(), None).await.unwrap();
++        backend
++            .put(&probe_key, b"x".to_vec().into(), None)
++            .await
++            .unwrap();
          assert_eq!(
              backend
 -                .put_if_absent(&probe_key, b"x".to_vec(), None)
@@ -965,7 +1055,7 @@ index 171a248..7abb2eb 100644
                  .await
                  .unwrap(),
              PutIfAbsentResult::Unsupported
-@@ -3797,6 +3879,7 @@ mod tests {
+@@ -3968,6 +4056,7 @@ mod tests {
              }),
              2,
          )
@@ -973,7 +1063,7 @@ index 171a248..7abb2eb 100644
          .unwrap();
          // A short read timer would reject the delayed PUT response if writes
          // accidentally reused the download transport.
-@@ -3829,6 +3912,7 @@ mod tests {
+@@ -4000,6 +4089,7 @@ mod tests {
              }),
              1,
          )
@@ -982,10 +1072,10 @@ index 171a248..7abb2eb 100644
          let result = tokio::time::timeout(
              Duration::from_millis(1700),
 diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
-index 51569f4..8cbceb2 100644
+index 0d6d76f0..2c338ad0 100644
 --- a/src/wrapper/tests.rs
 +++ b/src/wrapper/tests.rs
-@@ -7957,6 +7957,10 @@ fn cc_store_enqueues_an_upload_intent_when_a_writable_remote_is_configured() {
+@@ -8068,6 +8068,10 @@ fn cc_store_enqueues_an_upload_intent_when_a_writable_remote_is_configured() {
  
      let _lock = crate::config::config_path_lock();
      let _isolated = isolate_daemon_autostart(dir.path());
@@ -996,7 +1086,7 @@ index 51569f4..8cbceb2 100644
      maybe_enqueue_upload(&config, &store, &key, "foo.c", true);
  
      assert_eq!(spool_intent_count(&config), 1);
-@@ -8574,6 +8578,11 @@ fn nvcc_remote_absent_daemon_falls_through_to_compile() {
+@@ -8685,6 +8689,11 @@ fn nvcc_remote_absent_daemon_falls_through_to_compile() {
      let _isolated = isolate_daemon_autostart(dir.path());
      let mut config = test_config(dir.path().join("cache"));
      config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
@@ -1008,6 +1098,3 @@ index 51569f4..8cbceb2 100644
  
      // A reachable fake daemon answers the upload send instantly, so
      // no real daemon is auto-started (that path costs ~15s and would
--- 
-2.55.0
-

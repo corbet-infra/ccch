@@ -29,16 +29,16 @@ Tests: a forwarding driver's identity follows PATH from one call to the
 next and writes no linker-ver memo (the memoised version returned the
 first environment's banner); the placement memos differ under another CC.
 ---
- src/cache_key.rs       | 22 ++++++++++-----
- src/cache_key/tests.rs | 61 ++++++++++++++++++++++++++++++++++++++++++
- src/native_link_key.rs | 40 +++++++++++++++++++++++++--
+ src/cache_key.rs       | 22 +++++++++++++-----
+ src/cache_key/tests.rs | 61 ++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/native_link_key.rs | 40 +++++++++++++++++++++++++++++++--
  3 files changed, 115 insertions(+), 8 deletions(-)
 
 diff --git a/src/cache_key.rs b/src/cache_key.rs
-index d13687a..c7517d3 100644
+index d3dbbe27..a303381d 100644
 --- a/src/cache_key.rs
 +++ b/src/cache_key.rs
-@@ -11775,21 +11775,32 @@ fn is_bundled_rust_lld(linker: &Path, gcc_ld: &Path) -> bool {
+@@ -13303,21 +13303,32 @@ fn is_bundled_rust_lld(linker: &Path, gcc_ld: &Path) -> bool {
      }
  }
  
@@ -76,7 +76,7 @@ index d13687a..c7517d3 100644
      let output = env
          .command(&resolved)
          .ok()?
-@@ -11799,7 +11810,6 @@ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) ->
+@@ -13327,7 +13338,6 @@ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) ->
  
      let version = String::from_utf8_lossy(&output.stdout);
      let first_line = version.lines().next()?.to_string();
@@ -85,10 +85,10 @@ index d13687a..c7517d3 100644
  }
  
 diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
-index 8d9805f..cec513f 100644
+index c0c2beeb..a358a5ef 100644
 --- a/src/cache_key/tests.rs
 +++ b/src/cache_key/tests.rs
-@@ -20109,6 +20109,67 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
+@@ -22030,6 +22030,67 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
      assert_eq!(missing, None, "a linker that cannot run has no identity");
  }
  
@@ -157,10 +157,10 @@ index 8d9805f..cec513f 100644
  fn a_key_that_read_an_undeclared_variable_is_refused() {
      let env = crate::key_env::KeyEnv::from_parts([("RUSTFLAGS", "-a")], None);
 diff --git a/src/native_link_key.rs b/src/native_link_key.rs
-index f65eac5..9657f2d 100644
+index 09544f60..b4434c96 100644
 --- a/src/native_link_key.rs
 +++ b/src/native_link_key.rs
-@@ -157,10 +157,16 @@ struct CrtPlacementMemo {
+@@ -158,10 +158,16 @@ struct CrtPlacementMemo {
  /// Variables that change where a GCC or Clang driver looks for files.
  const CRT_SEARCH_ENV: &[&str] = &["LIBRARY_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH"];
  
@@ -178,7 +178,7 @@ index f65eac5..9657f2d 100644
      // Both spellings: a driver that dispatches on its own name (`ccache`,
      // `clang` via `aarch64-linux-gnu-clang`) canonicalizes to one binary and
      // places differently under each name.
-@@ -168,7 +174,7 @@ fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<(PathBuf, Str
+@@ -169,7 +175,7 @@ fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<(PathBuf, Str
      material.push(canonical.as_os_str().as_encoded_bytes());
      material.push(&metadata.len().to_le_bytes());
      material.push(&crate::cache_key::metadata_mtime_ns(&metadata).to_le_bytes());
@@ -187,7 +187,7 @@ index f65eac5..9657f2d 100644
          material.push(name.as_bytes());
          material.push(
              &env.var_os(name)
-@@ -3216,6 +3222,36 @@ done
+@@ -3372,6 +3378,36 @@ done
          assert!(place(&[&gone]).is_err());
      }
  
