@@ -2,9 +2,12 @@
 
 Releases are per product, tagged `<product>-v<version>`.
 
-## Unreleased
+## ccch 0.1.1
 
 - ccch edge: `TCP_NODELAY` on accepted connections. A small object on a kept connection was answered after about 41 ms (loopback; the body waited for the client's delayed acknowledgement), now in under a millisecond.
+
+## Unreleased
+
 - kache `2.5.3` (11 patches), patch 0010: when the store has to delete (size budget or free-space floor), entries are ranked by rebuild time saved per byte, not by use, age and size alone.
 - kache moves from upstream 2.2.0 to 2.5.1; all patches are re-based, none was taken upstream. Release number `2.5.2` = upstream `2.5.1` with 10 patches. The cache key version is unchanged (35): with cargo 1.100, rlibs and build-script runs built before the move still hit (with cargo 1.99.1 every registry dependency is keyed anew once, because that cargo passes no `--force-warn`); linked units (binaries, proc macros, build scripts) linked through a wrapper such as `wild-cc` are keyed anew once. The index of a local store is upgraded in place (generation 18); an older kache can still open it, but upstream warns that the cleanup of a kache without checkout-bound entries can drop such entries from the index and leave their files on disk (space lost, no wrong object): a kache that old gets its own `KACHE_CACHE_DIR`.
 - kache patch 0009: a version query (`rustc -vV`, `cc --version`) runs the compiler itself and never goes through the fallback wrapper. Through sccache it could sleep for ever (an sccache server that cannot see the compiler panics in its request task and never replies) while cargo held `~/.cargo/.package-cache`, which queued every cargo of the host (51 minutes in the worst case seen). The release-number patch is now 0010 (`2.2.2` = upstream `2.2.0` with 10 patches); the release build checks the new patch's marker.

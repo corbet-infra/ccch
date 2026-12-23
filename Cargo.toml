@@ -1,6 +1,6 @@
 [package]
 name = "ccch"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
 description = "The cache edge: hot copies of one S3 object store, one eviction play for every cache level"
