@@ -21,8 +21,7 @@ package_version=$(pin pyproject.toml version)
 [ "$package_version" = "$CIDR_RELEASE_VERSION" ] || { echo "kache/pyproject.toml says $package_version, the release run says $CIDR_RELEASE_VERSION" >&2; exit 1; }
 # The release number is upstream's major.minor plus our patch counter (2.5.2 = upstream 2.5.1, the pinned tag, with patches);
 # upstream publishes third digits of its own (v2.3.1, v2.5.1), so the number alone does not say which
-# base it is on; the marker in --version names the base and the patch count
-#.
+# base it is on; the marker in --version names the base and the patch count.
 upstream_base=${tag#v}
 [ "${package_version%.*}" = "${upstream_base%.*}" ] || { echo "the release number $package_version does not extend the pinned upstream tag $tag" >&2; exit 1; }
 patch_count=$(ls "$root"/kache/patches/*.patch | wc -l)
